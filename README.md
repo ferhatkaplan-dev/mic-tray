@@ -5,6 +5,8 @@ Basit bir mikrofon gürültü temizleme ve EQ tepsi uygulaması. PipeWire üzeri
 systemd --user, PipeWire ve Sway'dir. Kurulum betiği Arch/CachyOS için bağımlılık
 kontrolü ve paket ipucu verir; diğer dağıtımlarda paketleri elle kurmanız gerekir.
 
+MIT lisanslıdır.
+
 ## Özellikler
 
 - **RNNoise temizleme** — düşük CPU kullanımı hedefleyen varsayılan mod.
@@ -41,7 +43,7 @@ Dağıtım paketlerinin adları ve RNNoise LADSPA dosyasının yolu farklı olab
 2. Depoyu kalıcı tutacağınız bir yere klonlayın ve kurulum betiğini çalıştırın:
 
    ```bash
-   git clone <GitHub-repo-adresi> mic-tray
+   git clone https://github.com/ferhatkaplan-dev/mic-tray.git
    cd mic-tray
    ./install.sh
    ```
