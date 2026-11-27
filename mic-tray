@@ -231,7 +231,7 @@ def gain_linear(gain_db):
 
 
 def analyze_calibration_wav(path):
-    """Normal konuşmanın aktif bloklarına göre önerilen ek kazancı hesapla."""
+    """İşlenmiş konuşmayı hedefe yaklaştıracak ek kazanç farkını ölç."""
     with wave.open(path, "rb") as wav:
         if wav.getnchannels() != 1 or wav.getsampwidth() != 2:
             raise ValueError("Kayıt biçimi beklenenden farklı")
@@ -261,9 +261,8 @@ def analyze_calibration_wav(path):
     if p90 - p10 < 3.0:
         raise ValueError("Konuşma algılanmadı; normal sesle birkaç cümle söyleyin")
     median_dbfs = active[len(active) // 2]
-    suggested = max(GAIN_MIN_DB, min(GAIN_MAX_DB, GAIN_TARGET_DBFS - median_dbfs))
-    suggested = round(suggested * 2) / 2
-    return suggested, median_dbfs
+    gain_delta = round((GAIN_TARGET_DBFS - median_dbfs) * 2) / 2
+    return gain_delta, median_dbfs
 
 
 def preset_for(vals):
@@ -688,7 +687,7 @@ class EqWindow(Gtk.Window):
         self.gain_status = Gtk.Label(xalign=0)
         self.gain_status.set_hexpand(True)
         gain_row.pack_start(self.gain_status, True, True, 0)
-        self.calibrate_button = Gtk.Button(label="Konuşarak ayarla (5 sn)")
+        self.calibrate_button = Gtk.Button(label="İşlenmiş sesi ayarla (5 sn)")
         self.calibrate_button.connect("clicked", self.on_calibrate)
         gain_row.pack_start(self.calibrate_button, False, False, 0)
         gain_zero = Gtk.Button(label="0 dB")
@@ -696,7 +695,7 @@ class EqWindow(Gtk.Window):
         gain_row.pack_start(gain_zero, False, False, 0)
         gain_box.pack_start(gain_row, False, False, 0)
         gain_hint = Gtk.Label(
-            label="Normal sesinle konuş; kısa kayıt yalnızca ölçüm için kullanılır ve sonra silinir.",
+            label="Normal sesinle konuş; RNNoise, EQ ve limiter sonrası ses ölçülür. Kısa kayıt sonra silinir.",
             xalign=0,
         )
         gain_hint.set_line_wrap(True)
@@ -835,16 +834,8 @@ class EqWindow(Gtk.Window):
     def on_calibrate(self, *_args):
         if self._calibration_process:
             return
-        source = self.tray.state.get("mic")
-        if not source:
-            source = feeding_mic() if self.tray.state["mode"] == "clean" else None
-            if not source:
-                source = default_source()
-            if source in HIDDEN_SOURCES or not source:
-                available = list_sources()
-                source = available[0][0] if available else None
-        if not source or source in HIDDEN_SOURCES or ".monitor" in source:
-            self.update_gain_status("etkin fiziksel mikrofon bulunamadı")
+        if self.tray.state["mode"] != "clean" or not service_active():
+            self.update_gain_status("önce gürültü temizlemeyi açın")
             return
         if not shutil.which("pw-record"):
             self.update_gain_status("pw-record bulunamadı")
@@ -855,7 +846,7 @@ class EqWindow(Gtk.Window):
         self._calibration_path = path
         self._calibration_started = time.monotonic()
         command = [
-            "pw-record", "--target", source,
+            "pw-record", "--target", CLEAN_SRC,
             "--rate", str(CALIBRATION_RATE),
             "--channels", "1", "--channel-map", "MONO",
             "--format", "s16", "--container", "wav",
@@ -897,19 +888,20 @@ class EqWindow(Gtk.Window):
                 frames = wav.getnframes()
             if frames < int(CALIBRATION_SAMPLES * 0.8):
                 raise ValueError("Kayıt tamamlanmadı; mikrofon kaynağını kontrol edin")
-            suggested, measured = analyze_calibration_wav(self._calibration_path)
+            gain_delta, measured = analyze_calibration_wav(self._calibration_path)
         except (OSError, ValueError, wave.Error, struct.error) as exc:
             self._finish_calibration(error=str(exc))
             return False
+        current_gain = gain_db_of(self.tray.state)
+        suggested = max(
+            GAIN_MIN_DB,
+            min(GAIN_MAX_DB, round((current_gain + gain_delta) * 2) / 2),
+        )
         self.tray.state["gain_db"] = suggested
         save_state(self.tray.state)
         apply_eq(self.tray.state)
         self._finish_calibration(
-            detail=(
-                f"ölçüm {measured:.1f} dBFS → hedef {GAIN_TARGET_DBFS:.0f} dBFS"
-                if self.tray.state["mode"] == "clean"
-                else "ölçüm kaydedildi; temizleme modunda etkinleşir"
-            )
+            detail=f"işlenmiş ölçüm {measured:.1f} dBFS → hedef {GAIN_TARGET_DBFS:.0f} dBFS"
         )
         return False
 

@@ -22,11 +22,11 @@ MIT lisanslıdır.
 EQ yalnızca RNNoise modunda etkindir. PipeWire zinciri EQ değişikliğinde yeniden
 başlar; kısa bir mikrofon kesintisi olabilir.
 
-Limiter zincirin sonunda çalışır ve tepeyi −1 dBFS'e sınırlar; lookahead yaklaşık
-5 ms gecikme ekler. Konuşarak seviye ayarı seçilen fiziksel mikrofondan beş saniye
-örnek alır, aktif konuşma bloklarının RMS seviyesini −20 dBFS hedefine yaklaştırır
-ve kazancı ±12 dB içinde uygular. Kayıt geçici dosyaya alınır ve işlem bitince
-silinir; ölçüm için mikrofona normal sesle konuşun.
+Sinyal sırası: high-pass → RNNoise → EQ → kalibrasyon kazancı → limiter.
+Limiter tepeyi −1 dBFS'e sınırlar ve yaklaşık 5 ms gecikme ekler. Konuşarak seviye
+ayarı, **işlenmiş `mic.clean` çıkışını** beş saniye ölçer; mevcut gain hesaba katılır
+ve aktif konuşma bloklarının RMS seviyesi −20 dBFS hedefine yaklaştırılır. Kazanç
+±12 dB ile sınırlıdır. Geçici kayıt işlem bitince silinir; normal sesle konuşun.
 
 ## Gereksinimler
 
@@ -83,9 +83,9 @@ Tepsi simgesine tıklayarak mod, mikrofon ve EQ seçilir. EQ penceresi:
 Ekolayzer → Renk panelini aç…
 ```
 
-Penceredeki **Ses seviyesi → Konuşarak ayarla (5 sn)** düğmesine basıp normal
-sesinizle birkaç cümle söyleyin. Kalibrasyon kazancı yalnızca RNNoise modunda
-uygulanır; başka moddayken ölçüm ayarı kaydeder ve temizleme moduna geçince etkinleşir.
+Penceredeki **Ses seviyesi → İşlenmiş sesi ayarla (5 sn)** düğmesine basıp normal
+sesinizle birkaç cümle söyleyin. Kalibrasyon yalnızca RNNoise/`mic.clean` modu
+açıkken yapılabilir; böylece ölçüm görüşmede kullanılacak işlenmiş sesi temel alır.
 
 Durum ve teşhis:
 
