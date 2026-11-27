@@ -25,9 +25,10 @@ import fcntl
 import gi
 
 gi.require_version("Gtk", "3.0")
+gi.require_version("PangoCairo", "1.0")
 gi.require_version("AyatanaAppIndicator3", "0.1")
 from gi.repository import AyatanaAppIndicator3 as AppIndicator  # noqa: E402
-from gi.repository import Gio, GLib, Gtk  # noqa: E402
+from gi.repository import Gdk, Gio, GLib, Gtk, PangoCairo  # noqa: E402
 
 HOME = os.path.expanduser("~")
 CONF_PATH = os.path.join(HOME, ".config/pipewire/mic-clean.conf")
@@ -196,6 +197,11 @@ def fmt_db(value):
     return "0.0 dB" if abs(value) < 0.05 else f"{value:+.1f} dB"
 
 
+def auto_mid(bass, treble):
+    """Renk panelinde bas/tiz uçlara gittikçe ortayı dengele."""
+    return round(max(-6.0, min(6.0, -0.25 * (bass + treble))) * 2) / 2
+
+
 def eq_graph(eq):
     """Filtre zincirine eklenecek düğüm ve bağlantı metinleri."""
     nodes = f"""\
@@ -244,6 +250,16 @@ def service_state():
 
 def service_active():
     return service_state() == "active"
+
+
+def start_or_restart():
+    """Servisi başlat/yeniden başlat; failed durumundaysa önce temizle."""
+    if service_active():
+        run(["systemctl", "--user", "restart", SERVICE], timeout=10)
+        return
+    if service_state() == "failed":
+        run(["systemctl", "--user", "reset-failed", SERVICE], timeout=10)
+    run(["systemctl", "--user", "start", SERVICE], timeout=10)
 
 
 def hushmic_running():
@@ -328,11 +344,8 @@ def apply_mode(state, mode, announce=True, restart=True):
     if mode == "clean":
         stop_hushmic()
         changed = write_conf(state)
-        if service_active():
-            if restart or changed:
-                run(["systemctl", "--user", "restart", SERVICE], timeout=10)
-        else:
-            run(["systemctl", "--user", "start", SERVICE], timeout=10)
+        if restart or changed or not service_active():
+            start_or_restart()
         run(["pactl", "set-default-source", CLEAN_SRC])
         if announce:
             notify("Gürültü temizleme açık (RNNoise)")
@@ -361,10 +374,7 @@ def apply_eq(state):
     write_conf(state)
     if state["mode"] != "clean":
         return
-    if service_active():
-        run(["systemctl", "--user", "restart", SERVICE], timeout=10)
-    else:
-        run(["systemctl", "--user", "start", SERVICE], timeout=10)
+    start_or_restart()
     run(["pactl", "set-default-source", CLEAN_SRC])
 
 
@@ -373,11 +383,134 @@ def apply_mic(state, mic):
     save_state(state)
     if state["mode"] == "clean":
         write_conf(state)
-        run(["systemctl", "--user", "restart", SERVICE], timeout=10)
+        start_or_restart()
         run(["pactl", "set-default-source", CLEAN_SRC])
     elif state["mode"] == "raw" and mic:
         run(["pactl", "set-default-source", mic])
     notify(f"Mikrofon: {'Otomatik' if not mic else source_label(mic, list_sources())}")
+
+
+# ------------------------------------------------------------------ renk paneli
+class ColorPad(Gtk.DrawingArea):
+    """IntelliPAN tarzı 2D renk paneli: X = Bas, Y = Tiz."""
+
+    M = 24  # kenar boşluğu
+
+    def __init__(self, on_change, on_apply):
+        super().__init__()
+        self.set_size_request(320, 200)
+        self.set_hexpand(False)
+        self.add_events(
+            Gdk.EventMask.BUTTON_PRESS_MASK
+            | Gdk.EventMask.BUTTON_RELEASE_MASK
+            | Gdk.EventMask.POINTER_MOTION_MASK
+        )
+        self.connect("draw", self.on_draw)
+        self.connect("button-press-event", self.on_press)
+        self.connect("button-release-event", self.on_release)
+        self.connect("motion-notify-event", self.on_motion)
+        self.bass = 0.0
+        self.treble = 0.0
+        self._dragging = False
+        self._on_change = on_change
+        self._on_apply = on_apply
+
+    def set_values(self, bass, treble):
+        self.bass = max(-12.0, min(12.0, float(bass)))
+        self.treble = max(-12.0, min(12.0, float(treble)))
+        self.queue_draw()
+
+    def _bounds(self):
+        w = self.get_allocated_width()
+        h = self.get_allocated_height()
+        return self.M, w - self.M, self.M, h - self.M
+
+    def _set_from_xy(self, x, y):
+        x0, x1, y0, y1 = self._bounds()
+        bx = min(max(x, x0), x1)
+        by = min(max(y, y0), y1)
+        bass = round((((bx - x0) / (x1 - x0)) * 24 - 12) * 2) / 2
+        treble = round((((y1 - by) / (y1 - y0)) * 24 - 12) * 2) / 2
+        self.bass = bass
+        self.treble = treble
+        self.queue_draw()
+        self._on_change(bass, treble)
+
+    def on_press(self, _widget, event):
+        if event.button != 1:
+            return False
+        self._dragging = True
+        self._set_from_xy(event.x, event.y)
+        return True
+
+    def on_motion(self, _widget, event):
+        if self._dragging:
+            self._set_from_xy(event.x, event.y)
+            return True
+        return False
+
+    def on_release(self, _widget, event):
+        if event.button != 1 or not self._dragging:
+            return False
+        self._dragging = False
+        self._on_apply()
+        return True
+
+    def on_draw(self, _widget, cr):
+        w = self.get_allocated_width()
+        h = self.get_allocated_height()
+        fg = self.get_style_context().get_color(Gtk.StateFlags.NORMAL)
+        r, g, b = fg.red, fg.green, fg.blue
+
+        cr.set_source_rgba(r, g, b, 0.05)
+        cr.rectangle(0, 0, w, h)
+        cr.fill()
+
+        x0, x1, y0, y1 = self._bounds()
+
+        cr.set_source_rgba(r, g, b, 0.22)
+        cr.set_line_width(1)
+        cr.rectangle(x0, y0, x1 - x0, y1 - y0)
+        cr.stroke()
+
+        cr.set_source_rgba(r, g, b, 0.10)
+        for i in range(1, 4):
+            gx = x0 + (x1 - x0) * i / 4
+            gy = y0 + (y1 - y0) * i / 4
+            cr.move_to(gx, y0)
+            cr.line_to(gx, y1)
+            cr.stroke()
+            cr.move_to(x0, gy)
+            cr.line_to(x1, gy)
+            cr.stroke()
+
+        cx = (x0 + x1) / 2
+        cy = (y0 + y1) / 2
+        cr.set_source_rgba(r, g, b, 0.28)
+        cr.move_to(cx, y0)
+        cr.line_to(cx, y1)
+        cr.stroke()
+        cr.move_to(x0, cy)
+        cr.line_to(x1, cy)
+        cr.stroke()
+
+        cr.set_source_rgba(r, g, b, 0.65)
+        layout = self.create_pango_layout("Bas →")
+        cr.move_to(x1 - 44, y1 + 4)
+        PangoCairo.show_layout(cr, layout)
+        layout = self.create_pango_layout("↑ Tiz")
+        cr.move_to(x0, y0 - 20)
+        PangoCairo.show_layout(cr, layout)
+
+        px = x0 + (self.bass + 12) / 24 * (x1 - x0)
+        py = y1 - (self.treble + 12) / 24 * (y1 - y0)
+        cr.set_source_rgba(0.20, 0.51, 0.89, 1.0)
+        cr.arc(px, py, 7, 0, 2 * 3.141592653589793)
+        cr.fill_preserve()
+        cr.set_source_rgba(1, 1, 1, 0.9)
+        cr.set_line_width(2)
+        cr.stroke()
+        return False
 
 
 # ------------------------------------------------------------------ eq penceresi
@@ -386,7 +519,7 @@ class EqWindow(Gtk.Window):
         super().__init__(title="Mikrofon Ekolayzer")
         self.tray = tray
         self.set_border_width(12)
-        self.set_resizable(False)
+        self.set_default_size(440, -1)
         self._timer = None
         self._monitor_id = None
         self._loading = False
@@ -418,7 +551,17 @@ class EqWindow(Gtk.Window):
             preset_row.pack_start(btn, True, True, 0)
         box.pack_start(preset_row, False, False, 0)
 
-        # 3 bant
+        # 2D renk paneli (IntelliPAN tarzı)
+        self.pad = ColorPad(self.on_pad_change, self.on_pad_apply)
+        pad_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        pad_box.set_halign(Gtk.Align.CENTER)
+        pad_box.pack_start(self.pad, False, False, 0)
+        self.pad_info = Gtk.Label(xalign=0.5)
+        self.pad_info.get_style_context().add_class("dim-label")
+        pad_box.pack_start(self.pad_info, False, False, 0)
+        box.pack_start(pad_box, False, False, 0)
+
+        # gelişmiş: 3 bant slider'ları
         grid = Gtk.Grid(column_spacing=10, row_spacing=8)
         self.scales = {}
         self.values = {}
@@ -437,14 +580,24 @@ class EqWindow(Gtk.Window):
             grid.attach(val, 2, row, 1, 1)
             self.scales[key] = sc
             self.values[key] = val
-        box.pack_start(grid, False, False, 0)
+        expander = Gtk.Expander(label="Gelişmiş (3 bant)")
+        expander.set_expanded(False)
+        inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        inner.set_border_width(6)
+        inner.pack_start(grid, False, False, 0)
+        expander.add(inner)
+        box.pack_start(expander, False, False, 0)
 
         # kendini dinle
         self.monitor = Gtk.CheckButton(label="Kendini dinle (kulaklık kullan)")
         self.monitor.connect("toggled", self.on_monitor)
         box.pack_start(self.monitor, False, False, 0)
 
-        hint = Gtk.Label(label="Ayar değişince mikrofon ~1 saniye kesilebilir.", xalign=0)
+        hint = Gtk.Label(
+            label="Noktayı sürükle · ayar değişince mikrofon ~1 saniye kesilebilir.",
+            xalign=0,
+        )
+        hint.set_line_wrap(True)
         hint.get_style_context().add_class("dim-label")
         box.pack_start(hint, False, False, 0)
 
@@ -466,6 +619,8 @@ class EqWindow(Gtk.Window):
             self.scales[key].set_value(eq[key])
             self.values[key].set_text(fmt_db(eq[key]))
         self._loading = False
+        self.pad.set_values(eq["bass"], eq["treble"])
+        self._update_info(eq)
         self.update_status(eq)
         self.update_warn()
 
@@ -484,11 +639,36 @@ class EqWindow(Gtk.Window):
     def on_scale(self, *_args):
         if self._loading:
             return
+        vals = {key: round(self.scales[key].get_value(), 1) for key in EQ_KEYS}
         for key in EQ_KEYS:
-            self.values[key].set_text(fmt_db(round(self.scales[key].get_value(), 1)))
+            self.values[key].set_text(fmt_db(vals[key]))
+        self.pad.set_values(vals["bass"], vals["treble"])
+        self._update_info(vals)
         if self._timer:
             GLib.source_remove(self._timer)
         self._timer = GLib.timeout_add(400, self._apply)
+
+    def on_pad_change(self, bass, treble):
+        mid = auto_mid(bass, treble)
+        self._loading = True
+        self.scales["bass"].set_value(bass)
+        self.scales["mid"].set_value(mid)
+        self.scales["treble"].set_value(treble)
+        self._loading = False
+        for key in EQ_KEYS:
+            self.values[key].set_text(fmt_db(round(self.scales[key].get_value(), 1)))
+        self._update_info({"bass": bass, "mid": mid, "treble": treble})
+
+    def on_pad_apply(self):
+        if self._timer:
+            GLib.source_remove(self._timer)
+            self._timer = None
+        self._apply()
+
+    def _update_info(self, vals):
+        self.pad_info.set_text(
+            f"Bas {fmt_db(vals['bass'])} · Orta {fmt_db(vals['mid'])} · Tiz {fmt_db(vals['treble'])}"
+        )
 
     def _apply(self):
         self._timer = None
@@ -496,7 +676,10 @@ class EqWindow(Gtk.Window):
         eq["preset"] = preset_for(eq)
         self.tray.state["eq"] = eq
         save_state(self.tray.state)
+        self.tray.mark_busy()
         apply_eq(self.tray.state)
+        self.pad.set_values(eq["bass"], eq["treble"])
+        self._update_info(eq)
         self.update_status(eq)
         self.update_warn()
         self.tray.rebuild()
@@ -509,6 +692,7 @@ class EqWindow(Gtk.Window):
             self.scales[k].set_value(p[k])
             self.values[k].set_text(fmt_db(p[k]))
         self._loading = False
+        self.pad.set_values(p["bass"], p["treble"])
         if self._timer:
             GLib.source_remove(self._timer)
             self._timer = None
@@ -516,6 +700,7 @@ class EqWindow(Gtk.Window):
 
     def on_enable_clean(self, *_args):
         self.tray.state["mode"] = "clean"
+        self.tray.mark_busy()
         apply_mode(self.tray.state, "clean")
         self.tray.rebuild()
         GLib.timeout_add(600, lambda: (self.refresh(), False)[1])
@@ -578,6 +763,8 @@ class MicTray:
         self.ind.set_title("Mic Tray")
         self.menu = None
         self.miss = 0
+        self._busy_until = 0.0
+        self._recover = 0
         self.rebuild()
         GLib.timeout_add_seconds(3, self.tick)
         GLib.timeout_add_seconds(5, self.reapply)
@@ -590,17 +777,37 @@ class MicTray:
 
     # --- durum
     def tick(self):
-        # servis dışarıdan durdurulduysa (2 ardışık kontrol) modu güncelle
-        if self.state["mode"] == "clean" and not service_active():
-            self.miss += 1
-            if self.miss >= 2:
-                self.state["mode"] = "raw"
-                save_state(self.state)
-                self.miss = 0
+        # EQ/mikrofon değişikliği sırasında servis kısa süre inaktif olabilir
+        if time.monotonic() < self._busy_until:
+            self.rebuild()
+            return True
+        st = service_state()
+        if self.state["mode"] == "clean" and st != "active":
+            if st == "failed":
+                # kendi kendine toparlanmayı dene
+                self._recover += 1
+                if self._recover <= 3:
+                    start_or_restart()
+                    self.mark_busy(6)
+                else:
+                    self.state["mode"] = "raw"
+                    save_state(self.state)
+                    self._recover = 0
+                    notify("Gürültü temizleme başlatılamadı — ham mikrofona geçildi")
+            else:
+                self.miss += 1
+                if self.miss >= 3:
+                    self.state["mode"] = "raw"
+                    save_state(self.state)
+                    self.miss = 0
         else:
             self.miss = 0
+            self._recover = 0
         self.rebuild()
         return True
+
+    def mark_busy(self, seconds=6.0):
+        self._busy_until = time.monotonic() + seconds
 
     def icon(self):
         if self.state["mode"] == "clean" and service_active():
@@ -681,7 +888,7 @@ class MicTray:
             it.connect("activate", self.on_eq_preset, key)
             eqsub.append(it)
         eqsub.append(Gtk.SeparatorMenuItem())
-        win_item = Gtk.MenuItem(label="Pencereyi aç…")
+        win_item = Gtk.MenuItem(label="Renk panelini aç…")
         win_item.connect("activate", lambda *_: self.open_eq_window())
         eqsub.append(win_item)
         eq_item = Gtk.MenuItem(label="Ekolayzer")
@@ -716,6 +923,7 @@ class MicTray:
             "bass": p["bass"], "mid": p["mid"], "treble": p["treble"], "preset": key,
         }
         save_state(self.state)
+        self.mark_busy()
         apply_eq(self.state)
         if self.eqwin:
             self.eqwin.refresh()
@@ -729,11 +937,13 @@ class MicTray:
     # --- olaylar
     def on_mode(self, _item, mode):
         self.state["mode"] = mode
+        self.mark_busy()
         apply_mode(self.state, mode)
         GLib.timeout_add(600, lambda: (self.rebuild(), False)[1])
 
     def on_mic(self, _item, name):
         self.state["mic"] = name
+        self.mark_busy()
         apply_mic(self.state, name)
         GLib.timeout_add(600, lambda: (self.rebuild(), False)[1])
 
@@ -758,7 +968,7 @@ def main():
         dump()
         return
     if "--version" in sys.argv:
-        print("mic-tray 1.1")
+        print("mic-tray 1.2")
         return
     lock = acquire_single_instance()
     if lock is None:

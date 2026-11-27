@@ -49,10 +49,12 @@ mic-tray --version
 
 ### Ekolayzer
 
-Tepsi menüsü → **Ekolayzer** → hazır ayar seç ya da **Pencereyi aç…**:
+Tepsi menüsü → **Ekolayzer** → hazır ayar seç ya da **Renk panelini aç…**:
 
-- **Bas / Orta / Tiz**: -12…+12 dB, üç slider
+- **Renk paneli (IntelliPAN tarzı)**: kare pad üzerinde noktayı sürükle.
+  Yatay = Bas, dikey = Tiz; Orta bandı otomatik dengelenir.
 - **Hazır ayarlar**: Doğal, Konuşma, Sıcak, Yumuşak
+- **Gelişmiş**: Bas / Orta / Tiz slider'ları (-12…+12 dB)
 - **Kendini dinle**: işlenmiş mikrofonu hoparlöre verir (kulaklık kullanın,
   hoparlörde feedback olur). Pencere kapanınca otomatik kapanır.
 - **Sıfırla**: tüm bantlar 0 dB
