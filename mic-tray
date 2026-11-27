@@ -504,6 +504,7 @@ class ColorPad(Gtk.DrawingArea):
 
         px = x0 + (self.bass + 12) / 24 * (x1 - x0)
         py = y1 - (self.treble + 12) / 24 * (y1 - y0)
+        cr.new_path()
         cr.set_source_rgba(0.20, 0.51, 0.89, 1.0)
         cr.arc(px, py, 7, 0, 2 * 3.141592653589793)
         cr.fill_preserve()
