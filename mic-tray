@@ -8,6 +8,9 @@ Modlar:
 
 Mikrofon seçimi: "Otomatik" sistem varsayılanını takip eder; belirli bir
 mikrofon seçilirse zincir o cihaza kilitlenir (target.object).
+
+Ekolayzer: 3 bant (Bas / Orta / Tiz), -12..+12 dB, hazır ayarlar ve
+"kendini dinle" özelliği.
 """
 
 import json
@@ -34,6 +37,15 @@ SERVICE = "mic-clean.service"
 CLEAN_SRC = "mic.clean"
 HUSH_SRC = "hushmic_source"
 HIDDEN_SOURCES = {CLEAN_SRC, HUSH_SRC}
+
+EQ_DEFAULT = {"bass": 0.0, "mid": 0.0, "treble": 0.0, "preset": "flat"}
+EQ_PRESETS = {
+    "flat":   {"label": "Doğal",   "bass": 0.0,  "mid": 0.0,  "treble": 0.0},
+    "speech": {"label": "Konuşma", "bass": -3.0, "mid": 1.0,  "treble": 2.0},
+    "warm":   {"label": "Sıcak",   "bass": 3.0,  "mid": -1.0, "treble": 0.0},
+    "soft":   {"label": "Yumuşak", "bass": 0.0,  "mid": 0.0,  "treble": -3.0},
+}
+EQ_KEYS = ("bass", "mid", "treble")
 
 CONF_TEMPLATE = """\
 # mic-tray tarafından üretildi — elle düzenlemek yerine tepsi menüsünü kullan.
@@ -73,8 +85,12 @@ context.modules = [
                           "Retroactive VAD Grace (ms)" = 50.0
                           "Dry Mix"                    = 0.0
                       }} }}
+{eq_nodes}
                 ]
-                links = [ {{ output = "highpass:Out" input = "rnnoise:Input" }} ]
+                links = [
+                    {{ output = "highpass:Out" input = "rnnoise:Input" }}
+{eq_links}
+                ]
             }}
             audio.rate     = 48000
             audio.position = [ MONO ]
@@ -155,6 +171,53 @@ def wait_for_watcher(timeout=20.0):
     return False
 
 
+# ------------------------------------------------------------------ ekolayzer
+def eq_of(state):
+    """Durumdan doğrulanmış ekolayzer ayarını üret."""
+    raw = state.get("eq") or {}
+    out = dict(EQ_DEFAULT)
+    for key in EQ_KEYS:
+        try:
+            out[key] = max(-12.0, min(12.0, float(raw.get(key, 0.0))))
+        except (TypeError, ValueError):
+            pass
+    out["preset"] = preset_for(out)
+    return out
+
+
+def preset_for(vals):
+    for key, p in EQ_PRESETS.items():
+        if all(abs(vals.get(k, 0.0) - p[k]) < 0.01 for k in EQ_KEYS):
+            return key
+    return "custom"
+
+
+def fmt_db(value):
+    return "0.0 dB" if abs(value) < 0.05 else f"{value:+.1f} dB"
+
+
+def eq_graph(eq):
+    """Filtre zincirine eklenecek düğüm ve bağlantı metinleri."""
+    nodes = f"""\
+                    {{ type  = builtin
+                      name  = eq_bass
+                      label = bq_lowshelf
+                      control = {{ "Freq" = 200.0 "Q" = 0.7 "Gain" = {eq['bass']:.1f} }} }}
+                    {{ type  = builtin
+                      name  = eq_mid
+                      label = bq_peaking
+                      control = {{ "Freq" = 1000.0 "Q" = 0.9 "Gain" = {eq['mid']:.1f} }} }}
+                    {{ type  = builtin
+                      name  = eq_treble
+                      label = bq_highshelf
+                      control = {{ "Freq" = 4000.0 "Q" = 0.7 "Gain" = {eq['treble']:.1f} }} }}"""
+    links = """\
+                    { output = "rnnoise:Output" input = "eq_bass:In" }
+                    { output = "eq_bass:Out"    input = "eq_mid:In" }
+                    { output = "eq_mid:Out"     input = "eq_treble:In" }"""
+    return nodes, links
+
+
 def load_state():
     try:
         with open(STATE_PATH, encoding="utf-8") as fh:
@@ -163,6 +226,7 @@ def load_state():
         data = {}
     data.setdefault("mic", None)
     data.setdefault("mode", "clean" if service_active() else "raw")
+    data["eq"] = eq_of(data)
     return data
 
 
@@ -236,12 +300,23 @@ def source_label(name, sources):
 
 
 # ------------------------------------------------------------------- eylemler
-def write_conf(pinned_mic):
-    target = f'                target.object = "{pinned_mic}"' if pinned_mic else ""
-    text = CONF_TEMPLATE.format(target=target)
+def write_conf(state):
+    """Zincir dosyasını yaz; içerik değiştiyse True döndür."""
+    target = f'                target.object = "{state["mic"]}"' if state["mic"] else ""
+    nodes, links = eq_graph(eq_of(state))
+    text = CONF_TEMPLATE.format(target=target, eq_nodes=nodes, eq_links=links)
+    try:
+        with open(CONF_PATH, encoding="utf-8") as fh:
+            if fh.read() == text:
+                return False
+    except OSError:
+        pass
     os.makedirs(os.path.dirname(CONF_PATH), exist_ok=True)
-    with open(CONF_PATH, "w", encoding="utf-8") as fh:
+    tmp = CONF_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
         fh.write(text)
+    os.replace(tmp, CONF_PATH)
+    return True
 
 
 def stop_hushmic():
@@ -252,9 +327,9 @@ def apply_mode(state, mode, announce=True, restart=True):
     state["mode"] = mode
     if mode == "clean":
         stop_hushmic()
-        write_conf(state["mic"])
+        changed = write_conf(state)
         if service_active():
-            if restart:
+            if restart or changed:
                 run(["systemctl", "--user", "restart", SERVICE], timeout=10)
         else:
             run(["systemctl", "--user", "start", SERVICE], timeout=10)
@@ -281,11 +356,23 @@ def apply_mode(state, mode, announce=True, restart=True):
     save_state(state)
 
 
+def apply_eq(state):
+    """Ekolayzer ayarını zincire uygula (zincir yeniden başlar)."""
+    write_conf(state)
+    if state["mode"] != "clean":
+        return
+    if service_active():
+        run(["systemctl", "--user", "restart", SERVICE], timeout=10)
+    else:
+        run(["systemctl", "--user", "start", SERVICE], timeout=10)
+    run(["pactl", "set-default-source", CLEAN_SRC])
+
+
 def apply_mic(state, mic):
     state["mic"] = mic
     save_state(state)
     if state["mode"] == "clean":
-        write_conf(mic)
+        write_conf(state)
         run(["systemctl", "--user", "restart", SERVICE], timeout=10)
         run(["pactl", "set-default-source", CLEAN_SRC])
     elif state["mode"] == "raw" and mic:
@@ -293,10 +380,195 @@ def apply_mic(state, mic):
     notify(f"Mikrofon: {'Otomatik' if not mic else source_label(mic, list_sources())}")
 
 
+# ------------------------------------------------------------------ eq penceresi
+class EqWindow(Gtk.Window):
+    def __init__(self, tray):
+        super().__init__(title="Mikrofon Ekolayzer")
+        self.tray = tray
+        self.set_border_width(12)
+        self.set_resizable(False)
+        self._timer = None
+        self._monitor_id = None
+        self._loading = False
+        self._mon_guard = False
+        self._build()
+        self.connect("delete-event", self.on_close)
+
+    def _build(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        self.add(box)
+
+        # mod uyarısı (yalnızca gerektiğinde görünür)
+        self.warn = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.warn.set_no_show_all(True)
+        self.warn_label = Gtk.Label(xalign=0)
+        self.warn_label.set_line_wrap(True)
+        self.warn.pack_start(self.warn_label, True, True, 0)
+        self.warn_btn = Gtk.Button(label="Temizleme moduna geç")
+        self.warn_btn.connect("clicked", self.on_enable_clean)
+        self.warn.pack_start(self.warn_btn, False, False, 0)
+        box.pack_start(self.warn, False, False, 0)
+
+        # hazır ayarlar
+        preset_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        preset_row.set_homogeneous(True)
+        for key, p in EQ_PRESETS.items():
+            btn = Gtk.Button(label=p["label"])
+            btn.connect("clicked", self.on_preset, key)
+            preset_row.pack_start(btn, True, True, 0)
+        box.pack_start(preset_row, False, False, 0)
+
+        # 3 bant
+        grid = Gtk.Grid(column_spacing=10, row_spacing=8)
+        self.scales = {}
+        self.values = {}
+        for row, (key, label) in enumerate((("bass", "Bas"), ("mid", "Orta"), ("treble", "Tiz"))):
+            lbl = Gtk.Label(label=label, xalign=0)
+            sc = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, -12.0, 12.0, 0.5)
+            sc.set_draw_value(False)
+            sc.set_hexpand(True)
+            sc.set_size_request(250, -1)
+            sc.add_mark(0.0, Gtk.PositionType.BOTTOM, None)
+            sc.connect("value-changed", self.on_scale)
+            val = Gtk.Label(label="0.0 dB", xalign=1)
+            val.set_size_request(64, -1)
+            grid.attach(lbl, 0, row, 1, 1)
+            grid.attach(sc, 1, row, 1, 1)
+            grid.attach(val, 2, row, 1, 1)
+            self.scales[key] = sc
+            self.values[key] = val
+        box.pack_start(grid, False, False, 0)
+
+        # kendini dinle
+        self.monitor = Gtk.CheckButton(label="Kendini dinle (kulaklık kullan)")
+        self.monitor.connect("toggled", self.on_monitor)
+        box.pack_start(self.monitor, False, False, 0)
+
+        hint = Gtk.Label(label="Ayar değişince mikrofon ~1 saniye kesilebilir.", xalign=0)
+        hint.get_style_context().add_class("dim-label")
+        box.pack_start(hint, False, False, 0)
+
+        # alt satır
+        bottom = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.status = Gtk.Label(xalign=0)
+        self.status.get_style_context().add_class("dim-label")
+        bottom.pack_start(self.status, True, True, 0)
+        reset = Gtk.Button(label="Sıfırla")
+        reset.connect("clicked", lambda *_: self.on_preset(None, "flat"))
+        bottom.pack_end(reset, False, False, 0)
+        box.pack_start(bottom, False, False, 0)
+
+    # --- durum
+    def refresh(self):
+        eq = eq_of(self.tray.state)
+        self._loading = True
+        for key in EQ_KEYS:
+            self.scales[key].set_value(eq[key])
+            self.values[key].set_text(fmt_db(eq[key]))
+        self._loading = False
+        self.update_status(eq)
+        self.update_warn()
+
+    def update_status(self, eq):
+        key = eq.get("preset")
+        name = EQ_PRESETS[key]["label"] if key in EQ_PRESETS else "Özel"
+        self.status.set_text(f"Seçili: {name}")
+
+    def update_warn(self):
+        ok = self.tray.state["mode"] == "clean" and service_active()
+        self.warn.set_visible(not ok)
+        if not ok:
+            self.warn_label.set_text("Ekolayzer yalnızca gürültü temizleme açıkken etkindir.")
+
+    # --- olaylar
+    def on_scale(self, *_args):
+        if self._loading:
+            return
+        for key in EQ_KEYS:
+            self.values[key].set_text(fmt_db(round(self.scales[key].get_value(), 1)))
+        if self._timer:
+            GLib.source_remove(self._timer)
+        self._timer = GLib.timeout_add(400, self._apply)
+
+    def _apply(self):
+        self._timer = None
+        eq = {key: round(self.scales[key].get_value(), 1) for key in EQ_KEYS}
+        eq["preset"] = preset_for(eq)
+        self.tray.state["eq"] = eq
+        save_state(self.tray.state)
+        apply_eq(self.tray.state)
+        self.update_status(eq)
+        self.update_warn()
+        self.tray.rebuild()
+        return False
+
+    def on_preset(self, _btn, key):
+        p = EQ_PRESETS[key]
+        self._loading = True
+        for k in EQ_KEYS:
+            self.scales[k].set_value(p[k])
+            self.values[k].set_text(fmt_db(p[k]))
+        self._loading = False
+        if self._timer:
+            GLib.source_remove(self._timer)
+            self._timer = None
+        self._apply()
+
+    def on_enable_clean(self, *_args):
+        self.tray.state["mode"] = "clean"
+        apply_mode(self.tray.state, "clean")
+        self.tray.rebuild()
+        GLib.timeout_add(600, lambda: (self.refresh(), False)[1])
+
+    def on_monitor(self, cb):
+        if self._mon_guard:
+            return
+        if cb.get_active():
+            self.start_monitor()
+        else:
+            self.stop_monitor()
+
+    def start_monitor(self):
+        if self._monitor_id:
+            return
+        if not (self.tray.state["mode"] == "clean" and service_active()):
+            self._mon_guard = True
+            self.monitor.set_active(False)
+            self._mon_guard = False
+            notify("Önce gürültü temizlemeyi aç")
+            return
+        sink = run(["pactl", "get-default-sink"]) or "@DEFAULT_SINK@"
+        out = run([
+            "pactl", "load-module", "module-loopback",
+            f"source={CLEAN_SRC}", f"sink={sink}", "latency_msec=40",
+        ])
+        if out.isdigit():
+            self._monitor_id = out
+        else:
+            self._mon_guard = True
+            self.monitor.set_active(False)
+            self._mon_guard = False
+            notify("Kendini dinle başlatılamadı")
+
+    def stop_monitor(self):
+        if self._monitor_id:
+            run(["pactl", "unload-module", self._monitor_id])
+            self._monitor_id = None
+
+    def on_close(self, *_args):
+        self.stop_monitor()
+        self._mon_guard = True
+        self.monitor.set_active(False)
+        self._mon_guard = False
+        self.hide()
+        return True
+
+
 # ---------------------------------------------------------------------- menü
 class MicTray:
     def __init__(self):
         self.state = load_state()
+        self.eqwin = None
         self.ind = AppIndicator.Indicator.new(
             "mic-tray",
             "audio-input-microphone-symbolic",
@@ -341,9 +613,7 @@ class MicTray:
     def rebuild(self):
         sources = list_sources()
         mode = self.state["mode"]
-        active = (mode == "clean" and service_active()) or (
-            mode == "hush" and hushmic_running()
-        )
+        eq = eq_of(self.state)
 
         self.ind.set_icon_full(self.icon(), "Mikrofon")
 
@@ -398,6 +668,26 @@ class MicTray:
         mic_item.set_submenu(sub)
         menu.append(mic_item)
 
+        # ekolayzer
+        eqsub = Gtk.Menu()
+        eqgroup = None
+        for key, p in EQ_PRESETS.items():
+            if eqgroup is None:
+                it = Gtk.RadioMenuItem(label=p["label"])
+                eqgroup = it
+            else:
+                it = Gtk.RadioMenuItem.new_with_label_from_widget(eqgroup, p["label"])
+            it.set_active(eq.get("preset") == key)
+            it.connect("activate", self.on_eq_preset, key)
+            eqsub.append(it)
+        eqsub.append(Gtk.SeparatorMenuItem())
+        win_item = Gtk.MenuItem(label="Pencereyi aç…")
+        win_item.connect("activate", lambda *_: self.open_eq_window())
+        eqsub.append(win_item)
+        eq_item = Gtk.MenuItem(label="Ekolayzer")
+        eq_item.set_submenu(eqsub)
+        menu.append(eq_item)
+
         menu.append(Gtk.SeparatorMenuItem())
 
         refresh = Gtk.MenuItem(label="Yenile")
@@ -405,12 +695,36 @@ class MicTray:
         menu.append(refresh)
 
         quit_item = Gtk.MenuItem(label="Çıkış")
-        quit_item.connect("activate", lambda *_: Gtk.main_quit())
+        quit_item.connect("activate", lambda *_: self.quit())
         menu.append(quit_item)
 
         menu.show_all()
         self.menu = menu
         self.ind.set_menu(menu)
+
+    # --- ekolayzer
+    def open_eq_window(self):
+        if self.eqwin is None:
+            self.eqwin = EqWindow(self)
+        self.eqwin.show_all()
+        self.eqwin.refresh()
+        self.eqwin.present()
+
+    def on_eq_preset(self, _item, key):
+        p = EQ_PRESETS[key]
+        self.state["eq"] = {
+            "bass": p["bass"], "mid": p["mid"], "treble": p["treble"], "preset": key,
+        }
+        save_state(self.state)
+        apply_eq(self.state)
+        if self.eqwin:
+            self.eqwin.refresh()
+        self.rebuild()
+
+    def quit(self):
+        if self.eqwin:
+            self.eqwin.stop_monitor()
+        Gtk.main_quit()
 
     # --- olaylar
     def on_mode(self, _item, mode):
@@ -430,6 +744,7 @@ def dump():
     print(json.dumps({
         "mode": state["mode"],
         "pinned_mic": state["mic"],
+        "eq": state["eq"],
         "service_active": service_active(),
         "hushmic_running": hushmic_running(),
         "default_source": default_source(),
@@ -443,7 +758,7 @@ def main():
         dump()
         return
     if "--version" in sys.argv:
-        print("mic-tray 1.0")
+        print("mic-tray 1.1")
         return
     lock = acquire_single_instance()
     if lock is None:

@@ -47,6 +47,22 @@ mic-tray --dump     # durum JSON
 mic-tray --version
 ```
 
+### Ekolayzer
+
+Tepsi menüsü → **Ekolayzer** → hazır ayar seç ya da **Pencereyi aç…**:
+
+- **Bas / Orta / Tiz**: -12…+12 dB, üç slider
+- **Hazır ayarlar**: Doğal, Konuşma, Sıcak, Yumuşak
+- **Kendini dinle**: işlenmiş mikrofonu hoparlöre verir (kulaklık kullanın,
+  hoparlörde feedback olur). Pencere kapanınca otomatik kapanır.
+- **Sıfırla**: tüm bantlar 0 dB
+
+Ekolayzer yalnızca "Gürültü temizleme" modunda etkindir. Ayar değişince
+PipeWire zinciri yeniden başlar; mikrofon ~1 saniye kesilebilir (PipeWire
+1.6 filtre kontrollerini çalışma anında dışarı açmıyor).
+
+Bantlar: Bas = 200 Hz low shelf, Orta = 1 kHz peaking, Tiz = 4 kHz high shelf.
+
 ## Bluetooth adaptörü
 
 AR3011 adaptörü bazı açılışlarda `Opcode 0x0c03 failed: -110` ile takılıyor.
