@@ -10,6 +10,8 @@ MIT lisanslıdır.
 ## Özellikler
 
 - **RNNoise temizleme** — düşük CPU kullanımı hedefleyen varsayılan mod.
+- **Limiter** — LSP mono limiter, EQ ve kalibrasyon kazancından sonra; tepe seviyesi −1 dBFS'te tutulur.
+- **Konuşarak seviye ayarı** — beş saniyelik mikrofon örneğindeki konuşmayı ölçüp giriş kazancını ayarlar.
 - **HushMic** — isteğe bağlı, ayrıca kurulması gereken yüksek kaliteli motor.
 - **Ham mikrofon** — temizleme kapalı.
 - Tepsi menüsünden mikrofon seçimi; otomatik varsayılanı takip etme veya cihazı sabitleme.
@@ -20,21 +22,28 @@ MIT lisanslıdır.
 EQ yalnızca RNNoise modunda etkindir. PipeWire zinciri EQ değişikliğinde yeniden
 başlar; kısa bir mikrofon kesintisi olabilir.
 
+Limiter zincirin sonunda çalışır ve tepeyi −1 dBFS'e sınırlar; lookahead yaklaşık
+5 ms gecikme ekler. Konuşarak seviye ayarı seçilen fiziksel mikrofondan beş saniye
+örnek alır, aktif konuşma bloklarının RMS seviyesini −20 dBFS hedefine yaklaştırır
+ve kazancı ±12 dB içinde uygular. Kayıt geçici dosyaya alınır ve işlem bitince
+silinir; ölçüm için mikrofona normal sesle konuşun.
+
 ## Gereksinimler
 
 - Linux, kullanıcı oturumu açıkken çalışan **PipeWire** ve **systemd --user**
 - Python 3, PyGObject, GTK 3, PangoCairo ve Ayatana AppIndicator 0.1 bağları
-- PipeWire-Pulse (`pactl`), `pw-link`
+- PipeWire-Pulse (`pactl`), `pw-link`, `pw-record`
 - RNNoise LADSPA eklentisi: `/usr/lib/ladspa/librnnoise_ladspa.so`
+- LSP Plugins LADSPA: `/usr/lib/ladspa/lsp-plugins-ladspa.so`
 - Sway tepsi simgesi için Waybar veya StatusNotifierWatcher sağlayan başka bir panel
 
 Arch Linux / CachyOS için önerilen bağımlılık kurulumu:
 
 ```bash
-sudo pacman -S --needed pipewire pipewire-pulse libpulse python python-gobject gtk3 libayatana-appindicator noise-suppression-for-voice
+sudo pacman -S --needed pipewire pipewire-pulse libpulse python python-gobject gtk3 libayatana-appindicator noise-suppression-for-voice lsp-plugins-ladspa
 ```
 
-Dağıtım paketlerinin adları ve RNNoise LADSPA dosyasının yolu farklı olabilir.
+Dağıtım paketlerinin adları veya LADSPA eklentilerinin yolları farklı olabilir.
 `./install.sh` eksikleri kontrol eder; paket kurmaz ve `sudo` çalıştırmaz.
 
 ## Kurulum
@@ -73,6 +82,10 @@ Tepsi simgesine tıklayarak mod, mikrofon ve EQ seçilir. EQ penceresi:
 ```text
 Ekolayzer → Renk panelini aç…
 ```
+
+Penceredeki **Ses seviyesi → Konuşarak ayarla (5 sn)** düğmesine basıp normal
+sesinizle birkaç cümle söyleyin. Kalibrasyon kazancı yalnızca RNNoise modunda
+uygulanır; başka moddayken ölçüm ayarı kaydeder ve temizleme moduna geçince etkinleşir.
 
 Durum ve teşhis:
 
