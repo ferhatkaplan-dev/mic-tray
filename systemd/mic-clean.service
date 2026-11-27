@@ -1,6 +1,5 @@
 [Unit]
 Description=Mikrofon gurultu temizleme (RNNoise)
-Documentation=file:///home/domates/.config/pipewire/mic-clean.conf
 After=pipewire.service pipewire-session-manager.service
 BindsTo=pipewire.service
 # EQ ayarı değişince zincir sık yeniden başlar; systemd'nin hız sınırı kapatıldı.

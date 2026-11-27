@@ -1,74 +1,106 @@
 # mic-tray
 
-Linux (PipeWire + Sway) için mikrofon gürültü temizleme tepsi uygulaması.
+Basit bir mikrofon gürültü temizleme ve EQ tepsi uygulaması. PipeWire üzerinde
+çalışır; arayüz GTK 3 + Ayatana AppIndicator kullanır. İlk hedef Linux ortamı
+systemd --user, PipeWire ve Sway'dir. Kurulum betiği Arch/CachyOS için bağımlılık
+kontrolü ve paket ipucu verir; diğer dağıtımlarda paketleri elle kurmanız gerekir.
 
-## Ne yapar?
+## Özellikler
 
-Üç mod sunar:
+- **RNNoise temizleme** — düşük CPU kullanımı hedefleyen varsayılan mod.
+- **HushMic** — isteğe bağlı, ayrıca kurulması gereken yüksek kaliteli motor.
+- **Ham mikrofon** — temizleme kapalı.
+- Tepsi menüsünden mikrofon seçimi; otomatik varsayılanı takip etme veya cihazı sabitleme.
+- **IntelliPAN tarzı renk paneli** — noktayı sürükleyerek Bas ve Tiz ayarı; Orta otomatik dengelenir.
+- Hazır EQ ayarları ve gelişmiş 3 bant slider'ları.
+- İşlenmiş mikrofonu dinleme seçeneği (feedback riskine karşı kulaklık önerilir).
 
-| Mod | Motor | Kaynak | Not |
-|---|---|---|---|
-| Gürültü temizleme (stabil) | RNNoise | `mic.clean` | Hafif (~%10 CPU), kesintisiz |
-| Maksimum kalite | HushMic / DPDFNet2 | `hushmic_source` | Ağır (~%70-85 CPU), zayıf CPU'da takılabilir |
-| Temizlemesiz | — | ham mikrofon | Filtre yok |
+EQ yalnızca RNNoise modunda etkindir. PipeWire zinciri EQ değişikliğinde yeniden
+başlar; kısa bir mikrofon kesintisi olabilir.
 
-- Tepsi menüsünden mod seçimi
-- Mikrofon seçimi: "Otomatik" sistem varsayılanını izler, ya da belirli bir mikrofon kilitlenir
-- 3 bantlı basit ekolayzer (Bas / Orta / Tiz) + hazır ayarlar + "kendini dinle"
-- Ayarlar `~/.config/mic-tray/config.json` içinde saklanır
+## Gereksinimler
 
-## Nasıl çalışır?
+- Linux, kullanıcı oturumu açıkken çalışan **PipeWire** ve **systemd --user**
+- Python 3, PyGObject, GTK 3, PangoCairo ve Ayatana AppIndicator 0.1 bağları
+- PipeWire-Pulse (`pactl`), `pw-link`
+- RNNoise LADSPA eklentisi: `/usr/lib/ladspa/librnnoise_ladspa.so`
+- Sway tepsi simgesi için Waybar veya StatusNotifierWatcher sağlayan başka bir panel
 
-`mic-tray`, `~/.config/pipewire/mic-clean.conf` dosyasını üretir ve
-`mic-clean.service` (systemd --user) bu dosyayı `pipewire -c mic-clean.conf`
-ile çalıştırır. Zincir:
+Arch Linux / CachyOS için önerilen bağımlılık kurulumu:
 
+```bash
+sudo pacman -S --needed pipewire pipewire-pulse libpulse python python-gobject gtk3 libayatana-appindicator noise-suppression-for-voice
 ```
-donanım mikrofonu → 80 Hz high-pass → RNNoise → bas → orta → tiz → mic.clean
-```
+
+Dağıtım paketlerinin adları ve RNNoise LADSPA dosyasının yolu farklı olabilir.
+`./install.sh` eksikleri kontrol eder; paket kurmaz ve `sudo` çalıştırmaz.
 
 ## Kurulum
 
-```bash
-./install.sh
-```
+1. Gereksinimleri kurun.
+2. Depoyu kalıcı tutacağınız bir yere klonlayın ve kurulum betiğini çalıştırın:
 
-Sonra Sway otomatik başlatma satırını ekleyin (`~/.config/sway/config`):
+   ```bash
+   git clone <GitHub-repo-adresi> mic-tray
+   cd mic-tray
+   ./install.sh
+   ```
 
-```
-exec --no-startup-id ~/.local/bin/mic-tray
-```
+   Betik kullanıcı dizininize (`~/.local/bin` ve `~/.config`) kurar, gerekli
+   dosyaları kontrol eder ve systemd kullanıcı servisini etkinleştirir. Var olan
+   service/desktop dosyası farklıysa önce `.mic-tray-backup` yedeği oluşturur.
+   Sway config değişikliği etkileşimli kurulumda sorulur; etkileşimsiz kurulum
+   yalnızca eklenecek satırı gösterir. Betik `sudo` istemez.
+
+3. Sway yapılandırmasına tepsi uygulamasını başlatma satırı eklemek için
+   kurulum betiği izin ister. Atladıysanız `~/.config/sway/config` içine ekleyin:
+
+   ```conf
+   exec --no-startup-id ~/.local/bin/mic-tray
+   ```
+
+4. Sway'i yeniden yükleyin (`Mod+Shift+c`) veya oturumu kapatıp açın.
+
+Kurulum dosyaları depodaki betiklere sembolik bağlanır; depoyu taşımayın veya
+silmeden önce `./uninstall.sh` çalıştırın.
 
 ## Kullanım
 
-```bash
-mic-tray            # tepsi uygulaması
-mic-tray --dump     # durum JSON
-mic-tray --version
+Tepsi simgesine tıklayarak mod, mikrofon ve EQ seçilir. EQ penceresi:
+
+```text
+Ekolayzer → Renk panelini aç…
 ```
 
-### Ekolayzer
+Durum ve teşhis:
 
-Tepsi menüsü → **Ekolayzer** → hazır ayar seç ya da **Renk panelini aç…**:
+```bash
+~/.local/bin/mic-tray --dump
+systemctl --user status mic-clean.service
+journalctl --user -u mic-clean.service -n 50
+pactl list sources short
+```
 
-- **Renk paneli (IntelliPAN tarzı)**: kare pad üzerinde noktayı sürükle.
-  Yatay = Bas, dikey = Tiz; Orta bandı otomatik dengelenir.
-- **Hazır ayarlar**: Doğal, Konuşma, Sıcak, Yumuşak
-- **Gelişmiş**: Bas / Orta / Tiz slider'ları (-12…+12 dB)
-- **Kendini dinle**: işlenmiş mikrofonu hoparlöre verir (kulaklık kullanın,
-  hoparlörde feedback olur). Pencere kapanınca otomatik kapanır.
-- **Sıfırla**: tüm bantlar 0 dB
+Ayarlar `~/.config/mic-tray/config.json`, üretilen PipeWire zinciri
+`~/.config/pipewire/mic-clean.conf` içindedir.
 
-Ekolayzer yalnızca "Gürültü temizleme" modunda etkindir. Ayar değişince
-PipeWire zinciri yeniden başlar; mikrofon ~1 saniye kesilebilir (PipeWire
-1.6 filtre kontrollerini çalışma anında dışarı açmıyor).
+## Kaldırma
 
-Bantlar: Bas = 200 Hz low shelf, Orta = 1 kHz peaking, Tiz = 4 kHz high shelf.
+Proje dizininde:
 
-## Bluetooth adaptörü
+```bash
+./uninstall.sh
+```
 
-AR3011 adaptörü bazı açılışlarda `Opcode 0x0c03 failed: -110` ile takılıyor.
-`bt-reset` betiği adaptörü USB'den yeniden bağlar:
+Bu, uygulamanın kendi servis/tepsi entegrasyonunu kaldırır ve installer'ın
+yedeklediği dosyaları geri yükler. Kullanıcı EQ ayarlarını ve PipeWire config
+dosyasını **silmez**. İsterseniz sonradan elle kaldırabilirsiniz.
+
+## Bluetooth sıfırlama (isteğe bağlı)
+
+`bt-reset` yalnızca Atheros AR3011 USB Bluetooth adaptörünü bulursa müdahale
+eder. Bluetooth hizmetini yeniden başlatır; sistem genelinde etkisi vardır ve
+bu nedenle isteğe bağlıdır:
 
 ```bash
 sudo ~/.local/bin/bt-reset
@@ -76,11 +108,12 @@ sudo ~/.local/bin/bt-reset
 
 ## Sorun giderme
 
-```bash
-systemctl --user status mic-clean.service
-journalctl --user -u mic-clean.service -n 50
-pactl list sources short
-```
+- Servis: `systemctl --user status mic-clean.service`
+- Günlük: `journalctl --user -u mic-clean.service -n 100 --no-pager`
+- PipeWire kaynakları: `pactl list sources short`
+- Tepsi görünmüyor: Sway config içindeki `exec` satırını ve Waybar StatusNotifier
+  desteğini kontrol edin.
+- RNNoise eklentisi bulunamıyor: dağıtımınızda LADSPA eklentisinin paketini ve
+  dosya yolunu kontrol edin.
 
-DeepFilterNet LADSPA bu CPU'da (i5-2410M, AVX yok) gerçek zamanlı çalışmıyor
-(RTF 1.0–1.4); bu yüzden varsayılan motor RNNoise.
+HushMic/DPDFNet2 ayrı bir kurulumdur; yüklenmemişse HushMic modu kullanılamaz.
