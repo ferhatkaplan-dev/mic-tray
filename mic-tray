@@ -1,0 +1,465 @@
+#!/usr/bin/env python3
+"""mic-tray — mikrofon gürültü temizleme kontrolü (tepsi uygulaması).
+
+Modlar:
+  clean : RNNoise zinciri (stabil, hafif)   -> mic.clean
+  hush  : HushMic / DPDFNet2 (maks. kalite) -> hushmic_source
+  raw   : temizleme kapalı                  -> donanım mikrofonu
+
+Mikrofon seçimi: "Otomatik" sistem varsayılanını takip eder; belirli bir
+mikrofon seçilirse zincir o cihaza kilitlenir (target.object).
+"""
+
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import fcntl
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("AyatanaAppIndicator3", "0.1")
+from gi.repository import AyatanaAppIndicator3 as AppIndicator  # noqa: E402
+from gi.repository import Gio, GLib, Gtk  # noqa: E402
+
+HOME = os.path.expanduser("~")
+CONF_PATH = os.path.join(HOME, ".config/pipewire/mic-clean.conf")
+STATE_DIR = os.path.join(HOME, ".config/mic-tray")
+STATE_PATH = os.path.join(STATE_DIR, "config.json")
+SERVICE = "mic-clean.service"
+CLEAN_SRC = "mic.clean"
+HUSH_SRC = "hushmic_source"
+HIDDEN_SOURCES = {CLEAN_SRC, HUSH_SRC}
+
+CONF_TEMPLATE = """\
+# mic-tray tarafından üretildi — elle düzenlemek yerine tepsi menüsünü kullan.
+context.properties = {{
+    log.level = 0
+}}
+
+context.spa-libs = {{
+    audio.convert.* = audioconvert/libspa-audioconvert
+    support.*       = support/libspa-support
+}}
+
+context.modules = [
+    {{ name = libpipewire-module-rt
+        args = {{ }}
+        flags = [ ifexists nofail ] }}
+    {{ name = libpipewire-module-protocol-native }}
+    {{ name = libpipewire-module-client-node }}
+    {{ name = libpipewire-module-adapter }}
+    {{ name = libpipewire-module-filter-chain
+        args = {{
+            node.description = "Mikrofon (Gürültü Temizleme)"
+            media.name       = "Mikrofon (Gürültü Temizleme)"
+            filter.graph = {{
+                nodes = [
+                    {{ type  = builtin
+                      name  = highpass
+                      label = bq_highpass
+                      control = {{ "Freq" = 80.0 "Q" = 0.7 }} }}
+                    {{ type   = ladspa
+                      name   = rnnoise
+                      plugin = /usr/lib/ladspa/librnnoise_ladspa.so
+                      label  = noise_suppressor_mono
+                      control = {{
+                          "VAD Threshold (%)"          = 50.0
+                          "VAD Grace Period (ms)"      = 200.0
+                          "Retroactive VAD Grace (ms)" = 50.0
+                          "Dry Mix"                    = 0.0
+                      }} }}
+                ]
+                links = [ {{ output = "highpass:Out" input = "rnnoise:Input" }} ]
+            }}
+            audio.rate     = 48000
+            audio.position = [ MONO ]
+            capture.props = {{
+                node.name    = "mic.clean.capture"
+                node.passive = true
+{target}
+            }}
+            playback.props = {{
+                node.name        = "mic.clean"
+                node.description = "Mikrofon (Gürültü Temizleme)"
+                media.class      = Audio/Source
+            }}
+        }}
+    }}
+]
+"""
+
+
+# ---------------------------------------------------------------- yardımcılar
+def run(cmd, timeout=5):
+    try:
+        return subprocess.run(
+            cmd, capture_output=True, text=True, timeout=timeout
+        ).stdout.strip()
+    except Exception:
+        return ""
+
+
+def notify(text):
+    if shutil.which("notify-send"):
+        subprocess.Popen(
+            ["notify-send", "-a", "Mic Tray", "-i", "audio-input-microphone", "Mic Tray", text],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+
+
+def acquire_single_instance():
+    """Aynı anda iki tepsi simgesi olmasın diye kilit dosyası."""
+    path = os.path.join(HOME, ".local/state/mic-tray/lock")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fh = open(path, "w", encoding="utf-8")
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        fh.close()
+        return None
+    fh.write(str(os.getpid()))
+    fh.flush()
+    return fh
+
+
+def wait_for_watcher(timeout=20.0):
+    """Waybar'ın tepsi (StatusNotifierWatcher) hazır olmasını bekle."""
+    try:
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+    except Exception:
+        return False
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            res = bus.call_sync(
+                "org.freedesktop.DBus",
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus",
+                "NameHasOwner",
+                GLib.Variant("(s)", ("org.kde.StatusNotifierWatcher",)),
+                None,
+                Gio.DBusCallFlags.NONE,
+                1000,
+                None,
+            )
+            if res.unpack()[0]:
+                return True
+        except Exception:
+            pass
+        time.sleep(0.5)
+    return False
+
+
+def load_state():
+    try:
+        with open(STATE_PATH, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except Exception:
+        data = {}
+    data.setdefault("mic", None)
+    data.setdefault("mode", "clean" if service_active() else "raw")
+    return data
+
+
+def save_state(state):
+    os.makedirs(STATE_DIR, exist_ok=True)
+    tmp = STATE_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(state, fh, ensure_ascii=False, indent=2)
+    os.replace(tmp, STATE_PATH)
+
+
+def service_state():
+    return run(["systemctl", "--user", "is-active", SERVICE])
+
+
+def service_active():
+    return service_state() == "active"
+
+
+def hushmic_running():
+    return bool(run(["pgrep", "-x", "hushmic"]))
+
+
+def default_source():
+    return run(["pactl", "get-default-source"])
+
+
+def list_sources():
+    """[(node.name, açıklama)] — monitörler ve sanal kaynaklar hariç."""
+    raw = run(["pactl", "--format=json", "list", "sources"], timeout=8)
+    try:
+        data = json.loads(raw) if raw else []
+    except Exception:
+        data = []
+    out = []
+    for src in data:
+        name = src.get("name", "")
+        if not name or name in HIDDEN_SOURCES or ".monitor" in name:
+            continue
+        props = src.get("properties", {})
+        desc = (
+            props.get("node.description")
+            or props.get("device.description")
+            or props.get("device.alias")
+            or name
+        )
+        alsa = props.get("alsa.name") or props.get("alsa.card_name")
+        if alsa and alsa not in desc:
+            desc = f"{desc} ({alsa})"
+        out.append((name, desc))
+    return out
+
+
+def feeding_mic():
+    """RNNoise zincirini şu an besleyen donanım mikrofonu (node.name)."""
+    lines = run(["pw-link", "-l"], timeout=5).splitlines()
+    for i, line in enumerate(lines):
+        if line.strip().startswith(f"{CLEAN_SRC}.capture:input"):
+            for nxt in lines[i + 1 : i + 3]:
+                if "|<-" in nxt:
+                    return nxt.split("|<-", 1)[1].strip().split(":capture")[0]
+            return None
+    return None
+
+
+def source_label(name, sources):
+    for n, d in sources:
+        if n == name:
+            return d
+    return name or "—"
+
+
+# ------------------------------------------------------------------- eylemler
+def write_conf(pinned_mic):
+    target = f'                target.object = "{pinned_mic}"' if pinned_mic else ""
+    text = CONF_TEMPLATE.format(target=target)
+    os.makedirs(os.path.dirname(CONF_PATH), exist_ok=True)
+    with open(CONF_PATH, "w", encoding="utf-8") as fh:
+        fh.write(text)
+
+
+def stop_hushmic():
+    subprocess.run(["pkill", "-x", "hushmic"], capture_output=True)
+
+
+def apply_mode(state, mode, announce=True, restart=True):
+    state["mode"] = mode
+    if mode == "clean":
+        stop_hushmic()
+        write_conf(state["mic"])
+        if service_active():
+            if restart:
+                run(["systemctl", "--user", "restart", SERVICE], timeout=10)
+        else:
+            run(["systemctl", "--user", "start", SERVICE], timeout=10)
+        run(["pactl", "set-default-source", CLEAN_SRC])
+        if announce:
+            notify("Gürültü temizleme açık (RNNoise)")
+    elif mode == "hush":
+        run(["systemctl", "--user", "stop", SERVICE], timeout=10)
+        if not hushmic_running():
+            subprocess.Popen(
+                ["setsid", "hushmic", "--tray"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        if announce:
+            notify("HushMic açık (DPDFNet2, maks. kalite)")
+    else:  # raw
+        stop_hushmic()
+        run(["systemctl", "--user", "stop", SERVICE], timeout=10)
+        if state["mic"]:
+            run(["pactl", "set-default-source", state["mic"]])
+        if announce:
+            notify("Temizleme kapalı (ham mikrofon)")
+    save_state(state)
+
+
+def apply_mic(state, mic):
+    state["mic"] = mic
+    save_state(state)
+    if state["mode"] == "clean":
+        write_conf(mic)
+        run(["systemctl", "--user", "restart", SERVICE], timeout=10)
+        run(["pactl", "set-default-source", CLEAN_SRC])
+    elif state["mode"] == "raw" and mic:
+        run(["pactl", "set-default-source", mic])
+    notify(f"Mikrofon: {'Otomatik' if not mic else source_label(mic, list_sources())}")
+
+
+# ---------------------------------------------------------------------- menü
+class MicTray:
+    def __init__(self):
+        self.state = load_state()
+        self.ind = AppIndicator.Indicator.new(
+            "mic-tray",
+            "audio-input-microphone-symbolic",
+            AppIndicator.IndicatorCategory.APPLICATION_STATUS,
+        )
+        self.ind.set_status(AppIndicator.IndicatorStatus.ACTIVE)
+        self.ind.set_title("Mic Tray")
+        self.menu = None
+        self.miss = 0
+        self.rebuild()
+        GLib.timeout_add_seconds(3, self.tick)
+        GLib.timeout_add_seconds(5, self.reapply)
+
+    def reapply(self):
+        """PipeWire geç açıldıysa modu bir kez daha sessizce uygula."""
+        apply_mode(self.state, self.state["mode"], announce=False, restart=False)
+        self.rebuild()
+        return False
+
+    # --- durum
+    def tick(self):
+        # servis dışarıdan durdurulduysa (2 ardışık kontrol) modu güncelle
+        if self.state["mode"] == "clean" and not service_active():
+            self.miss += 1
+            if self.miss >= 2:
+                self.state["mode"] = "raw"
+                save_state(self.state)
+                self.miss = 0
+        else:
+            self.miss = 0
+        self.rebuild()
+        return True
+
+    def icon(self):
+        if self.state["mode"] == "clean" and service_active():
+            return "microphone-sensitivity-high-symbolic"
+        if self.state["mode"] == "hush" and hushmic_running():
+            return "audio-input-microphone-symbolic"
+        return "microphone-sensitivity-muted-symbolic"
+
+    # --- menü kurulumu
+    def rebuild(self):
+        sources = list_sources()
+        mode = self.state["mode"]
+        active = (mode == "clean" and service_active()) or (
+            mode == "hush" and hushmic_running()
+        )
+
+        self.ind.set_icon_full(self.icon(), "Mikrofon")
+
+        menu = Gtk.Menu()
+
+        # durum satırı
+        if mode == "clean" and service_active():
+            fed = feeding_mic()
+            status = f"Temizleme açık — {source_label(fed, sources) if fed else 'kaynak bekleniyor'}"
+        elif mode == "hush" and hushmic_running():
+            status = "HushMic açık — maksimum kalite"
+        elif mode == "raw":
+            status = f"Temizleme kapalı — {source_label(default_source(), sources)}"
+        else:
+            status = "Temizleme başlatılıyor…"
+        item = Gtk.MenuItem(label=status)
+        item.set_sensitive(False)
+        menu.append(item)
+
+        menu.append(Gtk.SeparatorMenuItem())
+
+        # modlar
+        for label, m in (
+            ("Gürültü temizleme (stabil)", "clean"),
+            ("Maksimum kalite (HushMic)", "hush"),
+            ("Temizlemesiz (ham mikrofon)", "raw"),
+        ):
+            it = Gtk.CheckMenuItem(label=label)
+            it.set_active(mode == m)
+            it.connect("activate", self.on_mode, m)
+            menu.append(it)
+
+        menu.append(Gtk.SeparatorMenuItem())
+
+        # mikrofon seçimi
+        sub = Gtk.Menu()
+        auto = Gtk.RadioMenuItem(label="Otomatik (sistem varsayılanı)")
+        auto.set_active(self.state["mic"] is None)
+        auto.connect("activate", self.on_mic, None)
+        sub.append(auto)
+        group = auto
+        if not sources:
+            none_item = Gtk.MenuItem(label="Mikrofon bulunamadı")
+            none_item.set_sensitive(False)
+            sub.append(none_item)
+        for name, desc in sources:
+            it = Gtk.RadioMenuItem.new_with_label_from_widget(group, desc)
+            it.set_active(self.state["mic"] == name)
+            it.connect("activate", self.on_mic, name)
+            sub.append(it)
+        mic_item = Gtk.MenuItem(label="Mikrofon")
+        mic_item.set_submenu(sub)
+        menu.append(mic_item)
+
+        menu.append(Gtk.SeparatorMenuItem())
+
+        refresh = Gtk.MenuItem(label="Yenile")
+        refresh.connect("activate", lambda *_: self.rebuild())
+        menu.append(refresh)
+
+        quit_item = Gtk.MenuItem(label="Çıkış")
+        quit_item.connect("activate", lambda *_: Gtk.main_quit())
+        menu.append(quit_item)
+
+        menu.show_all()
+        self.menu = menu
+        self.ind.set_menu(menu)
+
+    # --- olaylar
+    def on_mode(self, _item, mode):
+        self.state["mode"] = mode
+        apply_mode(self.state, mode)
+        GLib.timeout_add(600, lambda: (self.rebuild(), False)[1])
+
+    def on_mic(self, _item, name):
+        self.state["mic"] = name
+        apply_mic(self.state, name)
+        GLib.timeout_add(600, lambda: (self.rebuild(), False)[1])
+
+
+def dump():
+    state = load_state()
+    sources = list_sources()
+    print(json.dumps({
+        "mode": state["mode"],
+        "pinned_mic": state["mic"],
+        "service_active": service_active(),
+        "hushmic_running": hushmic_running(),
+        "default_source": default_source(),
+        "feeding_mic": feeding_mic(),
+        "sources": [{"name": n, "description": d} for n, d in sources],
+    }, ensure_ascii=False, indent=2))
+
+
+def main():
+    if "--dump" in sys.argv:
+        dump()
+        return
+    if "--version" in sys.argv:
+        print("mic-tray 1.0")
+        return
+    lock = acquire_single_instance()
+    if lock is None:
+        print("mic-tray zaten çalışıyor", file=sys.stderr)
+        return
+    # tepsi simgesi görünsün diye watcher'ı bekle (sway/waybar geç açılabilir)
+    wait_for_watcher()
+    # ilk açılışta seçili modu uygula (sessizce, yeniden başlatmadan)
+    st = load_state()
+    apply_mode(st, st["mode"], announce=False, restart=False)
+    tray = MicTray()
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    Gtk.main()
+    _ = tray
+    _ = lock
+
+
+if __name__ == "__main__":
+    main()

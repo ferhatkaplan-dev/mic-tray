@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Mic Tray
+Comment=Mikrofon gürültü temizleme ve mikrofon seçimi
+Exec=/home/domates/.local/bin/mic-tray
+Icon=audio-input-microphone
+Terminal=false
+X-GNOME-Autostart-enabled=true
+Categories=AudioVideo;Audio;

@@ -1,0 +1,51 @@
+#!/bin/bash
+# bt-reset — takılı kalan Atheros AR3011 (0cf3:3005) adaptörünü sıfırlar.
+# Kullanım: sudo bt-reset
+set -u
+
+if [ "$(id -u)" -ne 0 ]; then
+    echo "sudo ile çalıştır: sudo $0" >&2
+    exit 1
+fi
+
+find_dev() {
+    for d in /sys/bus/usb/devices/*/; do
+        [ -f "$d/idVendor" ] || continue
+        [ "$(cat "$d/idVendor")" = "0cf3" ] || continue
+        [ "$(cat "$d/idProduct")" = "3005" ] || continue
+        basename "$d"
+        return 0
+    done
+    return 1
+}
+
+DEV="$(find_dev)" || { echo "AR3011 bulunamadı (lsusb: 0cf3:3005)"; exit 1; }
+echo "adaptör: $DEV"
+
+echo "1) btusb sürücüsü kaldırılıyor"
+modprobe -r btusb 2>/dev/null || true
+sleep 1
+
+echo "2) USB cihazı yeniden bağlanıyor"
+echo "$DEV" > /sys/bus/usb/drivers/usb/unbind 2>/dev/null || true
+sleep 2
+echo "$DEV" > /sys/bus/usb/drivers/usb/bind 2>/dev/null || true
+sleep 3
+
+echo "3) btusb yükleniyor"
+modprobe btusb 2>/dev/null || true
+sleep 2
+
+echo "4) bluetooth servisi yeniden başlatılıyor"
+systemctl restart bluetooth
+sleep 3
+
+echo "--- sonuç ---"
+if bluetoothctl show 2>/dev/null | grep -q "Controller"; then
+    bluetoothctl show | head -6
+    echo "OK: adaptör hazır."
+else
+    echo "Adaptör hâlâ cevap vermiyor."
+    echo "Çözüm: makineyi tamamen KAPAT, 30 sn bekle, aç (yeniden başlatma yetmez)."
+    exit 1
+fi

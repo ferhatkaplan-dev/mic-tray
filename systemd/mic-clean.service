@@ -1,0 +1,15 @@
+[Unit]
+Description=Mikrofon gurultu temizleme (RNNoise)
+Documentation=file:///home/domates/.config/pipewire/mic-clean.conf
+After=pipewire.service pipewire-session-manager.service
+BindsTo=pipewire.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/pipewire -c mic-clean.conf
+Restart=on-failure
+RestartSec=2
+Slice=session.slice
+
+[Install]
+WantedBy=default.target
