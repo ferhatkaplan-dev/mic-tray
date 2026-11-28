@@ -24,6 +24,7 @@ import fcntl
 import math
 import struct
 import tempfile
+import threading
 import wave
 
 import gi
@@ -53,11 +54,13 @@ EQ_PRESETS = {
 EQ_KEYS = ("bass", "mid", "treble")
 GAIN_MIN_DB = -12.0
 GAIN_MAX_DB = 12.0
-GAIN_TARGET_DBFS = -20.0
-CALIBRATION_SECONDS = 5
+CALIBRATION_SILENCE_SECONDS = 1.5
+CALIBRATION_SPEECH_SECONDS = 6
+CALIBRATION_SECONDS = CALIBRATION_SILENCE_SECONDS + CALIBRATION_SPEECH_SECONDS
 CALIBRATION_RATE = 48000
-CALIBRATION_SAMPLES = CALIBRATION_RATE * CALIBRATION_SECONDS
+CALIBRATION_SAMPLES = round(CALIBRATION_RATE * CALIBRATION_SECONDS)
 LIMITER_THRESHOLD = 0.891251  # -1 dBFS
+CALIBRATION_PEAK_TARGET_DBFS = -6.0
 
 CONF_TEMPLATE = """\
 # mic-tray tarafından üretildi — elle düzenlemek yerine tepsi menüsünü kullan.
@@ -231,7 +234,7 @@ def gain_linear(gain_db):
 
 
 def analyze_calibration_wav(path):
-    """İşlenmiş konuşmayı hedefe yaklaştıracak ek kazanç farkını ölç."""
+    """Sessizlik tabanını ve konuşma tepe dağılımını ölçerek güvenli gain seç."""
     with wave.open(path, "rb") as wav:
         if wav.getnchannels() != 1 or wav.getsampwidth() != 2:
             raise ValueError("Kayıt biçimi beklenenden farklı")
@@ -240,29 +243,38 @@ def analyze_calibration_wav(path):
         raise ValueError("Kayıt boş")
 
     frame_size = 960  # 20 ms @ 48 kHz
-    levels = []
+    frames = []
     for offset in range(0, len(samples), frame_size):
         block = samples[offset : offset + frame_size]
         if not block:
             continue
         rms = math.sqrt(sum(sample * sample for sample in block) / len(block)) / 32768.0
-        if rms > 0:
-            levels.append(20 * math.log10(rms))
-    if not levels:
+        peak = max(abs(sample) for sample in block) / 32768.0
+        frames.append((20 * math.log10(max(rms, 1e-9)), 20 * math.log10(max(peak, 1e-9))))
+    if len(frames) < 30:
         raise ValueError("Seste ölçülebilir sinyal bulunamadı")
 
-    peak_dbfs = max(levels)
-    gate_dbfs = max(-55.0, peak_dbfs - 28.0)
-    active = sorted(level for level in levels if level >= gate_dbfs)
-    if len(active) < 15:  # en az yaklaşık 300 ms konuşma
-        raise ValueError("Yeterli konuşma algılanmadı; normal sesle tekrar deneyin")
-    p10 = active[int((len(active) - 1) * 0.10)]
-    p90 = active[int((len(active) - 1) * 0.90)]
-    if p90 - p10 < 3.0:
-        raise ValueError("Konuşma algılanmadı; normal sesle birkaç cümle söyleyin")
-    median_dbfs = active[len(active) // 2]
-    gain_delta = round((GAIN_TARGET_DBFS - median_dbfs) * 2) / 2
-    return gain_delta, median_dbfs
+    quiet_frames = max(1, round(CALIBRATION_SILENCE_SECONDS * CALIBRATION_RATE / frame_size))
+    quiet = sorted(rms for rms, _peak in frames[:quiet_frames])
+    speech_frames = frames[quiet_frames:]
+    noise_floor_dbfs = quiet[len(quiet) // 2]
+    # Noise gate: at least 8 dB above measured room/mic noise and above a
+    # conservative absolute floor. Use RMS for voice detection, peak for headroom.
+    speech_gate = max(-52.0, noise_floor_dbfs + 8.0)
+    active = [(rms, peak) for rms, peak in speech_frames if rms >= speech_gate]
+    if len(active) < 20:  # at least ~400 ms of detected speech
+        raise ValueError("Konuşma algılanmadı; sessizlikten sonra normal sesle metni okuyun")
+    active_rms = sorted(rms for rms, _peak in active)
+    if active_rms[-1] - noise_floor_dbfs < 10.0:
+        raise ValueError("Konuşma oda gürültüsünden yeterince ayrışmıyor; mikrofona yaklaşın veya gürültüyü azaltın")
+
+    # Maximize usable voice level while leaving ~6 dB peak headroom for natural
+    # emphasis. The downstream limiter remains a safety net, not a loudness target.
+    active_peaks = sorted(peak for _rms, peak in active)
+    p95_peak_dbfs = active_peaks[int((len(active_peaks) - 1) * 0.95)]
+    median_rms_dbfs = active_rms[len(active_rms) // 2]
+    gain_delta = round((CALIBRATION_PEAK_TARGET_DBFS - p95_peak_dbfs) * 2) / 2
+    return gain_delta, median_rms_dbfs, noise_floor_dbfs, p95_peak_dbfs
 
 
 def preset_for(vals):
@@ -614,6 +626,8 @@ class EqWindow(Gtk.Window):
         self._calibration_process = None
         self._calibration_path = None
         self._calibration_started = 0.0
+        self._meter_process = None
+        self._meter_thread = None
         self._build()
         self.connect("delete-event", self.on_close)
 
@@ -687,20 +701,39 @@ class EqWindow(Gtk.Window):
         self.gain_status = Gtk.Label(xalign=0)
         self.gain_status.set_hexpand(True)
         gain_row.pack_start(self.gain_status, True, True, 0)
-        self.calibrate_button = Gtk.Button(label="İşlenmiş sesi ayarla (5 sn)")
+        self.calibrate_button = Gtk.Button(label="Ses seviyesini ayarla (~8 sn)")
         self.calibrate_button.connect("clicked", self.on_calibrate)
         gain_row.pack_start(self.calibrate_button, False, False, 0)
         gain_zero = Gtk.Button(label="0 dB")
         gain_zero.connect("clicked", self.on_gain_zero)
         gain_row.pack_start(gain_zero, False, False, 0)
         gain_box.pack_start(gain_row, False, False, 0)
+        meter_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.meter_button = Gtk.ToggleButton(label="Canlı göstergeyi aç")
+        self.meter_button.connect("toggled", self.on_meter_toggled)
+        meter_row.pack_start(self.meter_button, False, False, 0)
+        self.meter = Gtk.ProgressBar()
+        self.meter.set_show_text(True)
+        self.meter.set_text("Bekliyor")
+        self.meter.set_hexpand(True)
+        meter_row.pack_start(self.meter, True, True, 0)
+        self.meter_readout = Gtk.Label(label="RMS: — · Tepe: —", xalign=1)
+        meter_row.pack_start(self.meter_readout, False, False, 0)
+        gain_box.pack_start(meter_row, False, False, 0)
         gain_hint = Gtk.Label(
-            label="Normal sesinle konuş; RNNoise, EQ ve limiter sonrası ses ölçülür. Kısa kayıt sonra silinir.",
+            label="Ölçüm: önce 1,5 sn sessiz kal, sonra 6 sn aşağıdaki metni normal sesinle oku. İşlenmiş çıkış ölçülür; konuşma tepelerine yaklaşık 6 dB güvenli pay bırakılır.",
             xalign=0,
         )
         gain_hint.set_line_wrap(True)
         gain_hint.get_style_context().add_class("dim-label")
         gain_box.pack_start(gain_hint, False, False, 0)
+        sample = Gtk.Label(
+            label="‘Bugün kısa bir deneme kaydı yapıyorum. Normal konuşma hızımı ve sesimi koruyorum. Her cümleyi doğal biçimde tamamlıyor, kelimeleri açıkça söylüyorum. Şimdi bir an durup tekrar konuşmaya devam ediyorum.’",
+            xalign=0,
+        )
+        sample.set_line_wrap(True)
+        sample.get_style_context().add_class("dim-label")
+        gain_box.pack_start(sample, False, False, 0)
         limiter_hint = Gtk.Label(label="Tepe limiter açık · tavan −1 dBFS · yaklaşık 5 ms ek gecikme", xalign=0)
         limiter_hint.get_style_context().add_class("dim-label")
         gain_box.pack_start(limiter_hint, False, False, 0)
@@ -749,6 +782,98 @@ class EqWindow(Gtk.Window):
         if detail:
             text += f" · {detail}"
         self.gain_status.set_text(text)
+
+    def on_meter_toggled(self, button):
+        if button.get_active():
+            if self.tray.state["mode"] != "clean" or not service_active():
+                button.set_active(False)
+                self.meter.set_text("Temizleme modu gerekli")
+                return
+            if not shutil.which("pw-record"):
+                button.set_active(False)
+                self.meter.set_text("pw-record bulunamadı")
+                return
+            command = [
+                "pw-record", "--target", CLEAN_SRC,
+                "--rate", str(CALIBRATION_RATE), "--channels", "1",
+                "--channel-map", "MONO", "--format", "f32", "--raw", "-",
+            ]
+            try:
+                self._meter_process = subprocess.Popen(
+                    command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL, bufsize=0,
+                )
+            except OSError:
+                self._meter_process = None
+                button.set_active(False)
+                self.meter.set_text("Gösterge başlatılamadı")
+                return
+            button.set_label("Canlı göstergeyi kapat")
+            self.meter.set_text("Dinleniyor…")
+            self._meter_thread = threading.Thread(
+                target=self._read_meter, args=(self._meter_process,), daemon=True
+            )
+            self._meter_thread.start()
+        else:
+            self.stop_meter()
+
+    def _read_meter(self, proc):
+        carry = b""
+        try:
+            while proc.stdout and proc.poll() is None:
+                data = proc.stdout.read(3840)  # 20 ms mono float32
+                if not data:
+                    break
+                data = carry + data
+                usable = len(data) - (len(data) % 4)
+                carry = data[usable:]
+                if not usable:
+                    continue
+                values = struct.unpack("<%df" % (usable // 4), data[:usable])
+                if not values:
+                    continue
+                peak = max(abs(value) for value in values if math.isfinite(value))
+                rms = math.sqrt(sum(value * value for value in values if math.isfinite(value)) / len(values))
+                GLib.idle_add(self.update_meter_levels, rms, peak)
+        except (OSError, ValueError, struct.error):
+            pass
+        GLib.idle_add(self._meter_ended, proc)
+
+    def update_meter_levels(self, rms, peak):
+        if self._meter_process is None:
+            return False
+        rms_db = 20 * math.log10(max(rms, 1e-9))
+        peak_db = 20 * math.log10(max(peak, 1e-9))
+        self.meter.set_fraction(max(0.0, min(1.0, (rms_db + 60.0) / 60.0)))
+        self.meter.set_text("Çok düşük" if rms_db < -45 else "Düşük" if rms_db < -30 else "İyi" if rms_db < -12 else "Yüksek")
+        warning = " · limiter devrede olabilir" if peak_db >= -1.5 else ""
+        self.meter_readout.set_text(f"RMS {rms_db:.1f} dBFS · Tepe {peak_db:.1f} dBFS{warning}")
+        return False
+
+    def _meter_ended(self, proc):
+        if proc is self._meter_process:
+            self.stop_meter()
+            self.meter.set_text("Gösterge durdu")
+        return False
+
+    def stop_meter(self):
+        proc = self._meter_process
+        self._meter_process = None
+        if proc:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+            if proc.stdout:
+                proc.stdout.close()
+        if hasattr(self, "meter_button"):
+            self.meter_button.set_label("Canlı göstergeyi aç")
+            if self.meter_button.get_active():
+                self._mon_guard = True
+                self.meter_button.set_active(False)
+                self._mon_guard = False
 
     def on_gain_zero(self, *_args):
         self.tray.state["gain_db"] = 0.0
@@ -862,7 +987,7 @@ class EqWindow(Gtk.Window):
             return
 
         self.calibrate_button.set_sensitive(False)
-        self.update_gain_status("5 sn konuş…")
+        self.update_gain_status("1,5 sn sessizlik, sonra 6 sn konuş…")
         GLib.timeout_add(200, self._poll_calibration)
 
     def _poll_calibration(self):
@@ -881,14 +1006,19 @@ class EqWindow(Gtk.Window):
             return False
         code = proc.poll()
         if code is None:
-            self.update_gain_status(f"konuşma ölçülüyor… {max(1, CALIBRATION_SECONDS - int(elapsed))} sn")
+            if elapsed < CALIBRATION_SILENCE_SECONDS:
+                remaining = CALIBRATION_SILENCE_SECONDS - elapsed
+                self.update_gain_status(f"sessiz kalın… {remaining:.1f} sn")
+            else:
+                remaining = CALIBRATION_SECONDS - elapsed
+                self.update_gain_status(f"metni okuyun… {max(0, remaining):.1f} sn")
             return True
         try:
             with wave.open(self._calibration_path, "rb") as wav:
                 frames = wav.getnframes()
             if frames < int(CALIBRATION_SAMPLES * 0.8):
                 raise ValueError("Kayıt tamamlanmadı; mikrofon kaynağını kontrol edin")
-            gain_delta, measured = analyze_calibration_wav(self._calibration_path)
+            gain_delta, measured, noise_floor, p95_peak = analyze_calibration_wav(self._calibration_path)
         except (OSError, ValueError, wave.Error, struct.error) as exc:
             self._finish_calibration(error=str(exc))
             return False
@@ -901,7 +1031,10 @@ class EqWindow(Gtk.Window):
         save_state(self.tray.state)
         apply_eq(self.tray.state)
         self._finish_calibration(
-            detail=f"işlenmiş ölçüm {measured:.1f} dBFS → hedef {GAIN_TARGET_DBFS:.0f} dBFS"
+            detail=(
+                f"gain {fmt_db(suggested)} · RMS {measured:.1f} · "
+                f"tepe p95 {p95_peak:.1f} · oda {noise_floor:.1f} dBFS"
+            )
         )
         return False
 
@@ -971,6 +1104,7 @@ class EqWindow(Gtk.Window):
 
     def on_close(self, *_args):
         self.cancel_calibration()
+        self.stop_meter()
         self.stop_monitor()
         self._mon_guard = True
         self.monitor.set_active(False)
@@ -1162,6 +1296,7 @@ class MicTray:
     def quit(self):
         if self.eqwin:
             self.eqwin.cancel_calibration()
+            self.eqwin.stop_meter()
             self.eqwin.stop_monitor()
         Gtk.main_quit()
 
@@ -1201,7 +1336,7 @@ def main():
         dump()
         return
     if "--version" in sys.argv:
-        print("mic-tray 1.3")
+        print("mic-tray 1.4")
         return
     lock = acquire_single_instance()
     if lock is None:

@@ -11,7 +11,8 @@ MIT lisanslıdır.
 
 - **RNNoise temizleme** — düşük CPU kullanımı hedefleyen varsayılan mod.
 - **Limiter** — LSP mono limiter, EQ ve kalibrasyon kazancından sonra; tepe seviyesi −1 dBFS'te tutulur.
-- **Konuşarak seviye ayarı** — beş saniyelik mikrofon örneğindeki konuşmayı ölçüp giriş kazancını ayarlar.
+- **Konuşarak seviye ayarı** — sessizlik tabanı ve konuşma tepelerini ölçüp gain'i güvenli headroom ile otomatik ayarlar.
+- **Canlı seviye göstergesi** — işlenmiş çıkışın RMS ve tepe seviyesini dBFS olarak gösterir; kayıt diske alınmaz.
 - **HushMic** — isteğe bağlı, ayrıca kurulması gereken yüksek kaliteli motor.
 - **Ham mikrofon** — temizleme kapalı.
 - Tepsi menüsünden mikrofon seçimi; otomatik varsayılanı takip etme veya cihazı sabitleme.
@@ -23,10 +24,13 @@ EQ yalnızca RNNoise modunda etkindir. PipeWire zinciri EQ değişikliğinde yen
 başlar; kısa bir mikrofon kesintisi olabilir.
 
 Sinyal sırası: high-pass → RNNoise → EQ → kalibrasyon kazancı → limiter.
-Limiter tepeyi −1 dBFS'e sınırlar ve yaklaşık 5 ms gecikme ekler. Konuşarak seviye
-ayarı, **işlenmiş `mic.clean` çıkışını** beş saniye ölçer; mevcut gain hesaba katılır
-ve aktif konuşma bloklarının RMS seviyesi −20 dBFS hedefine yaklaştırılır. Kazanç
-±12 dB ile sınırlıdır. Geçici kayıt işlem bitince silinir; normal sesle konuşun.
+Limiter tepeyi −1 dBFS'e sınırlar ve yaklaşık 5 ms gecikme ekler. Kalibrasyon,
+**işlenmiş `mic.clean` çıkışını** önce 1,5 saniye sessizlik ve ardından 6 saniye
+konuşma boyunca ölçer. Sessizlik oda gürültüsünü ayırt eder; konuşmanın 20 ms
+bloklarındaki 95. yüzdelik tepesine yaklaşık 6 dB pay bırakacak gain seçilir.
+Bu sabit bir RMS hedefi değildir: amaç limiter'ı sürekli çalıştırmadan sesi mümkün
+olduğunca yükseltmektir. Oda gürültüsü ile konuşma yeterince ayrışmıyorsa kalibrasyon
+uyarı verir. Gain ±12 dB ile sınırlıdır. Örnek geçici dosyaya yazılır ve bitince silinir.
 
 ## Gereksinimler
 
@@ -83,9 +87,17 @@ Tepsi simgesine tıklayarak mod, mikrofon ve EQ seçilir. EQ penceresi:
 Ekolayzer → Renk panelini aç…
 ```
 
-Penceredeki **Ses seviyesi → İşlenmiş sesi ayarla (5 sn)** düğmesine basıp normal
-sesinizle birkaç cümle söyleyin. Kalibrasyon yalnızca RNNoise/`mic.clean` modu
-açıkken yapılabilir; böylece ölçüm görüşmede kullanılacak işlenmiş sesi temel alır.
+Pencerede **Canlı göstergeyi aç** ile konuşma seviyesini gerçek zamanlı görebilirsiniz.
+Kalibrasyon için **Ses seviyesini ayarla (~8 sn)** düğmesine basın; ilk 1,5 saniye
+sessiz kalın, ardından aşağıdaki metni doğal ses ve günlük mikrofon mesafenizle okuyun:
+
+> Bugün kısa bir deneme kaydı yapıyorum. Normal konuşma hızımı ve sesimi koruyorum.
+> Her cümleyi doğal biçimde tamamlıyor, kelimeleri açıkça söylüyorum. Şimdi bir an
+> durup tekrar konuşmaya devam ediyorum.
+
+Kalibrasyon yalnızca RNNoise/`mic.clean` modu açıkken yapılır. Canlı gösterge
+RMS (ortalama seviye) ve tepe dBFS değerini gösterir; “limiter devrede olabilir”
+uyarısı geliyorsa konuşma tepeleri limiter tavanına yaklaşıyordur.
 
 Durum ve teşhis:
 
