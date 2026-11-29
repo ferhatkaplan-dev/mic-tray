@@ -65,6 +65,8 @@ CALIBRATION_PEAK_TARGET_DBFS = -6.0
 NOISE_LEARN_SECONDS = 3
 NOISE_LEARN_SAMPLES = round(CALIBRATION_RATE * NOISE_LEARN_SECONDS)
 NOISE_MIN_DBFS = -75.0
+NOISE_LEVEL_SPREAD_LIMIT_DB = 12.0
+NOISE_PEAK_MARGIN_LIMIT_DB = 22.0
 GATE_STRENGTHS = {
     "light":    {"label": "Hafif",   "margin_db": 14.0, "reduction_db": -12.0},
     "balanced": {"label": "Dengeli", "margin_db": 10.0, "reduction_db": -20.0},
@@ -350,7 +352,11 @@ def analyze_noise_wav(path):
     peak_max = 20 * math.log10(max(max(peaks), 1e-9))
     if median < NOISE_MIN_DBFS:
         raise ValueError("Sinyal çok düşük; mikrofonun açık olduğundan emin olun")
-    if p90 - p10 > 6.0 or peak_max > median + 14.0:
+    # Background levels can vary noticeably (AGC, fans, room movement). Reject
+    # only broad level changes or peaks that are much more consistent with speech
+    # or an impact than with a normal ambient floor.
+    if (p90 - p10 > NOISE_LEVEL_SPREAD_LIMIT_DB
+            or peak_max > median + NOISE_PEAK_MARGIN_LIMIT_DB):
         raise ValueError("Sessizlikte konuşma veya ani ses algılandı; sessizce tekrar deneyin")
 
     low = _rms_dbfs(_biquad(samples, "low", 300.0))
@@ -1832,7 +1838,7 @@ def main():
         dump()
         return
     if "--version" in sys.argv:
-        print("mic-tray 1.6")
+        print("mic-tray 1.7")
         return
     lock = acquire_single_instance()
     if lock is None:
