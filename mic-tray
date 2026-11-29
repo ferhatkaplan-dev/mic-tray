@@ -62,6 +62,16 @@ CALIBRATION_SAMPLES = round(CALIBRATION_RATE * CALIBRATION_SECONDS)
 LIMITER_THRESHOLD = 0.891251  # -1 dBFS
 CALIBRATION_PEAK_TARGET_DBFS = -6.0
 
+NOISE_LEARN_SECONDS = 3
+NOISE_LEARN_SAMPLES = round(CALIBRATION_RATE * NOISE_LEARN_SECONDS)
+NOISE_MIN_DBFS = -75.0
+GATE_STRENGTHS = {
+    "light":    {"label": "Hafif",   "margin_db": 14.0, "reduction_db": -12.0},
+    "balanced": {"label": "Dengeli", "margin_db": 10.0, "reduction_db": -20.0},
+    "strong":   {"label": "Güçlü",   "margin_db": 6.0,  "reduction_db": -32.0},
+}
+GATE_DEFAULT = {"enabled": False, "strength": "balanced"}
+
 CONF_TEMPLATE = """\
 # mic-tray tarafından üretildi — elle düzenlemek yerine tepsi menüsünü kullan.
 context.properties = {{
@@ -101,7 +111,7 @@ context.modules = [
                           "Dry Mix"                    = 0.0
                       }} }}
 {eq_nodes}
-                    {{ type   = ladspa
+{gate_node}                    {{ type   = ladspa
                       name   = peak_limiter
                       plugin = /usr/lib/ladspa/lsp-plugins-ladspa.so
                       label  = "http://lsp-plug.in/plugins/ladspa/limiter_mono"
@@ -123,7 +133,7 @@ context.modules = [
                 links = [
                     {{ output = "highpass:Out" input = "rnnoise:Input" }}
 {eq_links}
-                    {{ output = "eq_treble:Out" input = "peak_limiter:Input" }}
+{gate_links}
                 ]
             }}
             audio.rate     = 48000
@@ -277,6 +287,163 @@ def analyze_calibration_wav(path):
     return gain_delta, median_rms_dbfs, noise_floor_dbfs, p95_peak_dbfs
 
 
+def _biquad(samples, kind, freq, rate=CALIBRATION_RATE, q=0.7071):
+    """Ölçüm için basit RBJ low/high-pass (sesi değiştirmez, yalnız analiz)."""
+    w0 = 2 * math.pi * freq / rate
+    cosw = math.cos(w0)
+    alpha = math.sin(w0) / (2 * q)
+    if kind == "low":
+        b0 = (1 - cosw) / 2
+        b1 = 1 - cosw
+    else:
+        b0 = (1 + cosw) / 2
+        b1 = -(1 + cosw)
+    b2 = b0
+    a0 = 1 + alpha
+    a1 = -2 * cosw
+    a2 = 1 - alpha
+    b0, b1, b2, a1, a2 = b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0
+    out = []
+    x1 = x2 = y1 = y2 = 0.0
+    for value in samples:
+        x0 = float(value)
+        y0 = b0 * x0 + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2
+        out.append(y0)
+        x2, x1 = x1, x0
+        y2, y1 = y1, y0
+    return out
+
+
+def _rms_dbfs(samples):
+    if not samples:
+        return -120.0
+    rms = math.sqrt(sum(value * value for value in samples) / len(samples)) / 32768.0
+    return 20 * math.log10(max(rms, 1e-9))
+
+
+def analyze_noise_wav(path):
+    """Sessizlik kaydından ortam tabanını ve kaba bant dağılımını çıkar."""
+    with wave.open(path, "rb") as wav:
+        if wav.getnchannels() != 1 or wav.getsampwidth() != 2:
+            raise ValueError("Kayıt biçimi beklenenden farklı")
+        samples = struct.unpack("<%dh" % wav.getnframes(), wav.readframes(wav.getnframes()))
+    if len(samples) < CALIBRATION_RATE:
+        raise ValueError("Kayıt çok kısa")
+
+    frame_size = 960  # 20 ms
+    levels = []
+    peaks = []
+    for offset in range(0, len(samples), frame_size):
+        block = samples[offset : offset + frame_size]
+        if not block:
+            continue
+        rms = math.sqrt(sum(value * value for value in block) / len(block)) / 32768.0
+        levels.append(20 * math.log10(max(rms, 1e-9)))
+        peaks.append(max(abs(value) for value in block) / 32768.0)
+    if len(levels) < 30:
+        raise ValueError("Kayıt çok kısa")
+
+    ordered = sorted(levels)
+    median = ordered[len(ordered) // 2]
+    p10 = ordered[int((len(ordered) - 1) * 0.10)]
+    p90 = ordered[int((len(ordered) - 1) * 0.90)]
+    peak_max = 20 * math.log10(max(max(peaks), 1e-9))
+    if median < NOISE_MIN_DBFS:
+        raise ValueError("Sinyal çok düşük; mikrofonun açık olduğundan emin olun")
+    if p90 - p10 > 6.0 or peak_max > median + 14.0:
+        raise ValueError("Sessizlikte konuşma veya ani ses algılandı; sessizce tekrar deneyin")
+
+    low = _rms_dbfs(_biquad(samples, "low", 300.0))
+    high = _rms_dbfs(_biquad(samples, "high", 3000.0))
+    mid = _rms_dbfs(_biquad(_biquad(samples, "high", 300.0), "low", 3000.0))
+    return {
+        "floor_db": round(median, 2),
+        "low_db": round(low, 2),
+        "mid_db": round(mid, 2),
+        "high_db": round(high, 2),
+    }
+
+
+def noise_of(state):
+    raw = state.get("noise") or {}
+    def number(key):
+        try:
+            value = float(raw.get(key))
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(value):
+            return None
+        return max(-120.0, min(0.0, value))
+
+    return {
+        "floor_db": number("floor_db"),
+        "low_db": number("low_db"),
+        "mid_db": number("mid_db"),
+        "high_db": number("high_db"),
+        "gain_db": number("gain_db"),
+        "captured_at": str(raw.get("captured_at") or ""),
+    }
+
+
+def gate_of(state):
+    raw = state.get("gate") or {}
+    strength = raw.get("strength")
+    if strength not in GATE_STRENGTHS:
+        strength = "balanced"
+    return {"enabled": bool(raw.get("enabled", False)), "strength": strength}
+
+
+def gate_params(state, enabled=None):
+    gate = gate_of(state)
+    noise = noise_of(state)
+    active = gate["enabled"] if enabled is None else bool(enabled)
+    if not active or noise["floor_db"] is None:
+        return None
+    preset = GATE_STRENGTHS[gate["strength"]]
+    threshold_db = max(-70.0, min(-18.0, noise["floor_db"] + preset["margin_db"]))
+    return {
+        "threshold_db": threshold_db,
+        "threshold_lin": 10 ** (threshold_db / 20.0),
+        "reduction_lin": 10 ** (preset["reduction_db"] / 20.0),
+        "strength": gate["strength"],
+        "preset": preset,
+    }
+
+
+def gate_graph(state, enabled=None):
+    """Profil tabanlı gürültü kapısı düğümü ve bağlantıları."""
+    params = gate_params(state, enabled)
+    if params is None:
+        return "", '                    { output = "eq_treble:Out" input = "peak_limiter:Input" }'
+    node = f"""\
+                    {{ type   = ladspa
+                      name   = profiled_gate
+                      plugin = /usr/lib/ladspa/lsp-plugins-ladspa.so
+                      label  = "http://lsp-plug.in/plugins/ladspa/gate_mono"
+                      control = {{
+                          "Bypass"              = 0
+                          "Input gain (G)"      = 1.0
+                          "Output gain (G)"     = 1.0
+                          "Sidechain mode"      = 1
+                          "Curve threshold (G)" = {params["threshold_lin"]:.6f}
+                          "Curve zone size (G)" = 0.25
+                          "Hysteresis"          = 0
+                          "Attack (ms)"         = 5.0
+                          "Release (ms)"        = 120.0
+                          "Hold time (ms)"      = 100.0
+                          "Reduction (G)"       = {params["reduction_lin"]:.6f}
+                          "Makeup gain (G)"     = 1.0
+                          "Dry gain (G)"        = 0.0
+                          "Wet gain (G)"        = 1.0
+                          "Dry/Wet balance (%)" = 100
+                      }} }}
+"""
+    links = """\
+                    { output = "eq_treble:Out" input = "profiled_gate:Input" }
+                    { output = "profiled_gate:Output" input = "peak_limiter:Input" }"""
+    return node, links
+
+
 def preset_for(vals):
     for key, p in EQ_PRESETS.items():
         if all(abs(vals.get(k, 0.0) - p[k]) < 0.01 for k in EQ_KEYS):
@@ -323,8 +490,11 @@ def load_state():
         data = {}
     data.setdefault("mic", None)
     data.setdefault("mode", "clean" if service_active() else "raw")
+    data.setdefault("noise", {})
+    data.setdefault("gate", dict(GATE_DEFAULT))
     data["eq"] = eq_of(data)
     data["gain_db"] = gain_db_of(data)
+    data["gate"] = gate_of(data)
     return data
 
 
@@ -360,6 +530,10 @@ def hushmic_running():
 
 def default_source():
     return run(["pactl", "get-default-source"])
+
+
+def source_exists(name):
+    return bool(name) and name in run(["pactl", "list", "short", "sources"], timeout=8)
 
 
 def list_sources():
@@ -408,17 +582,24 @@ def source_label(name, sources):
 
 
 # ------------------------------------------------------------------- eylemler
-def write_conf(state):
-    """Zincir dosyasını yaz; içerik değiştiyse True döndür."""
+def render_conf(state, gate_enabled=None):
     target = f'                target.object = "{state["mic"]}"' if state["mic"] else ""
     nodes, links = eq_graph(eq_of(state))
-    text = CONF_TEMPLATE.format(
+    gate_node, gate_links = gate_graph(state, gate_enabled)
+    return CONF_TEMPLATE.format(
         target=target,
         eq_nodes=nodes,
         eq_links=links,
+        gate_node=gate_node,
+        gate_links=gate_links,
         gain_linear=gain_linear(gain_db_of(state)),
         limiter_threshold=LIMITER_THRESHOLD,
     )
+
+
+def write_conf(state, gate_enabled=None):
+    """Zincir dosyasını yaz; içerik değiştiyse True döndür."""
+    text = render_conf(state, gate_enabled)
     try:
         with open(CONF_PATH, encoding="utf-8") as fh:
             if fh.read() == text:
@@ -467,9 +648,9 @@ def apply_mode(state, mode, announce=True, restart=True):
     save_state(state)
 
 
-def apply_eq(state):
+def apply_eq(state, gate_enabled=None):
     """Ekolayzer ayarını zincire uygula (zincir yeniden başlar)."""
-    write_conf(state)
+    write_conf(state, gate_enabled)
     if state["mode"] != "clean":
         return
     start_or_restart()
@@ -628,6 +809,12 @@ class EqWindow(Gtk.Window):
         self._calibration_started = 0.0
         self._meter_process = None
         self._meter_thread = None
+        self._learning_process = None
+        self._learning_path = None
+        self._learning_started = 0.0
+        self._learning_retries = 0
+        self._gate_before_learning = False
+        self._noise_guard = False
         self._build()
         self.connect("delete-event", self.on_close)
 
@@ -739,6 +926,39 @@ class EqWindow(Gtk.Window):
         gain_box.pack_start(limiter_hint, False, False, 0)
         box.pack_start(gain_box, False, False, 0)
 
+        # ortam gürültüsü profili ve profil tabanlı kapı
+        noise_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
+        noise_title = Gtk.Label(label="Ortam gürültüsü", xalign=0)
+        noise_title.get_style_context().add_class("heading")
+        noise_box.pack_start(noise_title, False, False, 0)
+        self.noise_status = Gtk.Label(xalign=0)
+        self.noise_status.set_line_wrap(True)
+        noise_box.pack_start(self.noise_status, False, False, 0)
+        self.noise_bands = Gtk.Label(xalign=0)
+        self.noise_bands.get_style_context().add_class("dim-label")
+        noise_box.pack_start(self.noise_bands, False, False, 0)
+        noise_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.learn_button = Gtk.Button(label="Sessizliği öğren (3 sn)")
+        self.learn_button.connect("clicked", self.on_learn_noise)
+        noise_row.pack_start(self.learn_button, False, False, 0)
+        self.gate_toggle = Gtk.CheckButton(label="Gürültü kapısı")
+        self.gate_toggle.connect("toggled", self.on_gate_toggled)
+        noise_row.pack_start(self.gate_toggle, False, False, 0)
+        self.gate_strength = Gtk.ComboBoxText()
+        for key, preset in GATE_STRENGTHS.items():
+            self.gate_strength.append(key, preset["label"])
+        self.gate_strength.connect("changed", self.on_gate_strength)
+        noise_row.pack_start(self.gate_strength, False, False, 0)
+        noise_box.pack_start(noise_row, False, False, 0)
+        noise_hint = Gtk.Label(
+            label="Öğrenirken 3 saniye konuşmayın; fan/klimalar normal çalışsın. Kapı, öğrenilen tabanın altındaki artık gürültüyü konuşma aralarında bastırır; konuşma sırasındaki gürültüyü RNNoise azaltır.",
+            xalign=0,
+        )
+        noise_hint.set_line_wrap(True)
+        noise_hint.get_style_context().add_class("dim-label")
+        noise_box.pack_start(noise_hint, False, False, 0)
+        box.pack_start(noise_box, False, False, 0)
+
         # kendini dinle
         self.monitor = Gtk.CheckButton(label="Kendini dinle (kulaklık kullan)")
         self.monitor.connect("toggled", self.on_monitor)
@@ -773,6 +993,7 @@ class EqWindow(Gtk.Window):
         self.pad.set_values(eq["bass"], eq["treble"])
         self._update_info(eq)
         self.update_gain_status()
+        self.update_noise_status()
         self.update_status(eq)
         self.update_warn()
 
@@ -782,6 +1003,71 @@ class EqWindow(Gtk.Window):
         if detail:
             text += f" · {detail}"
         self.gain_status.set_text(text)
+
+    def update_noise_status(self, detail=None):
+        noise = noise_of(self.tray.state)
+        gate = gate_of(self.tray.state)
+        if noise["floor_db"] is None:
+            text = "Ortam profili yok — önce sessizliği öğrenin"
+        else:
+            text = f"Ortam tabanı: {noise['floor_db']:.1f} dBFS"
+            if noise["captured_at"]:
+                text += f" · {noise['captured_at']}"
+            if gate["enabled"]:
+                text += f" · kapı açık ({GATE_STRENGTHS[gate['strength']]['label']})"
+            else:
+                text += " · kapı kapalı"
+        if detail:
+            text += f" · {detail}"
+        self.noise_status.set_text(text)
+
+        if None in (noise["floor_db"], noise["low_db"], noise["mid_db"], noise["high_db"]):
+            self.noise_bands.set_text("")
+        else:
+            self.noise_bands.set_text(
+                f"Bas {noise['low_db']:.1f} · Orta {noise['mid_db']:.1f} · "
+                f"Tiz {noise['high_db']:.1f} dBFS"
+            )
+        learning = self._learning_process is not None
+        self._noise_guard = True
+        self.gate_toggle.set_active(gate["enabled"] and noise["floor_db"] is not None)
+        self.gate_toggle.set_sensitive(noise["floor_db"] is not None and not learning)
+        self.gate_strength.set_active_id(gate["strength"])
+        self.gate_strength.set_sensitive(not learning)
+        self._noise_guard = False
+
+    def on_gate_toggled(self, button):
+        if self._noise_guard:
+            return
+        noise = noise_of(self.tray.state)
+        if button.get_active() and noise["floor_db"] is None:
+            self._noise_guard = True
+            button.set_active(False)
+            self._noise_guard = False
+            self.update_noise_status("önce sessizliği öğrenin")
+            return
+        gate = gate_of(self.tray.state)
+        self.tray.state["gate"] = {"enabled": button.get_active(), "strength": gate["strength"]}
+        save_state(self.tray.state)
+        self.tray.mark_busy()
+        apply_eq(self.tray.state)
+        self.update_noise_status("kapı güncellendi")
+        self.tray.rebuild()
+
+    def on_gate_strength(self, combo):
+        if self._noise_guard:
+            return
+        key = combo.get_active_id()
+        if key not in GATE_STRENGTHS:
+            return
+        gate = gate_of(self.tray.state)
+        self.tray.state["gate"] = {"enabled": gate["enabled"], "strength": key}
+        save_state(self.tray.state)
+        if gate["enabled"]:
+            self.tray.mark_busy()
+            apply_eq(self.tray.state)
+        self.update_noise_status(f"güç: {GATE_STRENGTHS[key]['label']}")
+        self.tray.rebuild()
 
     def on_meter_toggled(self, button):
         if button.get_active():
@@ -1060,6 +1346,138 @@ class EqWindow(Gtk.Window):
         if self._calibration_process or self._calibration_path:
             self._finish_calibration(error="Ölçüm iptal edildi")
 
+    def on_learn_noise(self, *_args):
+        if self._learning_process or self._calibration_process:
+            return
+        if self.tray.state["mode"] != "clean" or not service_active():
+            self.update_noise_status("önce gürültü temizlemeyi açın")
+            return
+        if not shutil.which("pw-record"):
+            self.update_noise_status("pw-record bulunamadı")
+            return
+
+        self.stop_meter()
+        self._gate_before_learning = gate_of(self.tray.state)["enabled"]
+        self._learning_retries = 0
+        self.learn_button.set_sensitive(False)
+        self.calibrate_button.set_sensitive(False)
+        self._noise_guard = True
+        self.gate_toggle.set_sensitive(False)
+        self.gate_strength.set_sensitive(False)
+        self._noise_guard = False
+        self.update_noise_status("zincir hazırlanıyor…")
+        self.tray.mark_busy()
+        apply_eq(self.tray.state, gate_enabled=False)
+        GLib.timeout_add(1200, self._start_noise_record)
+
+    def _start_noise_record(self):
+        if self._learning_process is not None:
+            return False
+        if not source_exists(CLEAN_SRC):
+            self._learning_retries += 1
+            if self._learning_retries <= 6:
+                self.update_noise_status("mikrofon kaynağı bekleniyor…")
+                GLib.timeout_add(500, self._start_noise_record)
+                return False
+            self._finish_noise_learning(error="Temizleme kaynağı hazır değil", restore=True)
+            return False
+
+        fd, path = tempfile.mkstemp(prefix="mic-tray-noise-", suffix=".wav")
+        os.close(fd)
+        self._learning_path = path
+        self._learning_started = time.monotonic()
+        command = [
+            "pw-record", "--target", CLEAN_SRC,
+            "--rate", str(CALIBRATION_RATE),
+            "--channels", "1", "--channel-map", "MONO",
+            "--format", "s16", "--container", "wav",
+            "--sample-count", str(NOISE_LEARN_SAMPLES), path,
+        ]
+        try:
+            self._learning_process = subprocess.Popen(
+                command, stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+        except OSError as exc:
+            self._finish_noise_learning(error=f"Kayıt başlatılamadı: {exc}", restore=True)
+            return False
+
+        self.update_noise_status("3 sn sessiz kalın…")
+        GLib.timeout_add(200, self._poll_noise_learning)
+        return False
+
+    def _poll_noise_learning(self):
+        proc = self._learning_process
+        if proc is None:
+            return False
+        elapsed = time.monotonic() - self._learning_started
+        if elapsed > NOISE_LEARN_SECONDS + 5 and proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+            self._finish_noise_learning(error="Kayıt zaman aşımına uğradı", restore=True)
+            return False
+        if proc.poll() is None:
+            remaining = max(0.0, NOISE_LEARN_SECONDS - elapsed)
+            self.update_noise_status(f"sessiz kalın… {remaining:.1f} sn")
+            return True
+        try:
+            with wave.open(self._learning_path, "rb") as wav:
+                frames = wav.getnframes()
+            if frames < int(NOISE_LEARN_SAMPLES * 0.8):
+                raise ValueError("Kayıt tamamlanmadı; mikrofon kaynağını kontrol edin")
+            measured = analyze_noise_wav(self._learning_path)
+        except (OSError, ValueError, wave.Error, struct.error) as exc:
+            self._finish_noise_learning(error=str(exc), restore=True)
+            return False
+
+        gain = gain_db_of(self.tray.state)
+        self.tray.state["noise"] = {
+            "floor_db": round(measured["floor_db"] - gain, 2),
+            "low_db": round(measured["low_db"] - gain, 2),
+            "mid_db": round(measured["mid_db"] - gain, 2),
+            "high_db": round(measured["high_db"] - gain, 2),
+            "gain_db": gain,
+            "captured_at": time.strftime("%d.%m %H:%M"),
+        }
+        gate = gate_of(self.tray.state)
+        self.tray.state["gate"] = {"enabled": True, "strength": gate["strength"]}
+        save_state(self.tray.state)
+        self.tray.mark_busy()
+        apply_eq(self.tray.state)
+        warning = "ortam gürültüsü yüksek" if measured["floor_db"] > -40.0 else None
+        self._finish_noise_learning(detail=warning)
+        return False
+
+    def _finish_noise_learning(self, error=None, detail=None, restore=False):
+        self._learning_process = None
+        if self._learning_path:
+            try:
+                os.unlink(self._learning_path)
+            except OSError:
+                pass
+            self._learning_path = None
+        self.learn_button.set_sensitive(True)
+        self.calibrate_button.set_sensitive(True)
+        if restore:
+            apply_eq(self.tray.state)
+        self.update_noise_status(error or detail)
+        self.tray.rebuild()
+
+    def cancel_noise_learning(self):
+        proc = self._learning_process
+        if proc and proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        if self._learning_process or self._learning_path:
+            self._finish_noise_learning(error="Öğrenme iptal edildi", restore=True)
+
     def on_enable_clean(self, *_args):
         self.tray.state["mode"] = "clean"
         self.tray.mark_busy()
@@ -1104,6 +1522,7 @@ class EqWindow(Gtk.Window):
 
     def on_close(self, *_args):
         self.cancel_calibration()
+        self.cancel_noise_learning()
         self.stop_meter()
         self.stop_monitor()
         self._mon_guard = True
@@ -1217,6 +1636,19 @@ class MicTray:
             it.connect("activate", self.on_mode, m)
             menu.append(it)
 
+        noise = noise_of(self.state)
+        gate = gate_of(self.state)
+        gate_label = (
+            f"Ortam gürültü kapısı ({noise['floor_db']:.0f} dBFS)"
+            if noise["floor_db"] is not None
+            else "Ortam gürültü kapısı (profil yok)"
+        )
+        gate_item = Gtk.CheckMenuItem(label=gate_label)
+        gate_item.set_active(gate["enabled"] and noise["floor_db"] is not None)
+        gate_item.set_sensitive(noise["floor_db"] is not None)
+        gate_item.connect("activate", self.on_gate_menu)
+        menu.append(gate_item)
+
         menu.append(Gtk.SeparatorMenuItem())
 
         # mikrofon seçimi
@@ -1293,9 +1725,25 @@ class MicTray:
             self.eqwin.refresh()
         self.rebuild()
 
+    def on_gate_menu(self, item):
+        noise = noise_of(self.state)
+        if noise["floor_db"] is None:
+            notify("Önce ekolayzer penceresinden sessizliği öğrenin")
+            self.rebuild()
+            return
+        gate = gate_of(self.state)
+        self.state["gate"] = {"enabled": item.get_active(), "strength": gate["strength"]}
+        save_state(self.state)
+        self.mark_busy()
+        apply_eq(self.state)
+        if self.eqwin:
+            self.eqwin.refresh()
+        self.rebuild()
+
     def quit(self):
         if self.eqwin:
             self.eqwin.cancel_calibration()
+            self.eqwin.cancel_noise_learning()
             self.eqwin.stop_meter()
             self.eqwin.stop_monitor()
         Gtk.main_quit()
@@ -1323,6 +1771,13 @@ def dump():
         "eq": state["eq"],
         "gain_db": state["gain_db"],
         "limiter": {"enabled": True, "ceiling_dbfs": -1.0, "lookahead_ms": 5.0},
+        "noise": noise_of(state),
+        "gate": {
+            **gate_of(state),
+            "threshold_db": (
+                gate_params(state)["threshold_db"] if gate_params(state) else None
+            ),
+        },
         "service_active": service_active(),
         "hushmic_running": hushmic_running(),
         "default_source": default_source(),
@@ -1336,7 +1791,7 @@ def main():
         dump()
         return
     if "--version" in sys.argv:
-        print("mic-tray 1.4")
+        print("mic-tray 1.5")
         return
     lock = acquire_single_instance()
     if lock is None:

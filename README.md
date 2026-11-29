@@ -13,6 +13,7 @@ MIT lisanslıdır.
 - **Limiter** — LSP mono limiter, EQ ve kalibrasyon kazancından sonra; tepe seviyesi −1 dBFS'te tutulur.
 - **Konuşarak seviye ayarı** — sessizlik tabanı ve konuşma tepelerini ölçüp gain'i güvenli headroom ile otomatik ayarlar.
 - **Canlı seviye göstergesi** — işlenmiş çıkışın RMS ve tepe seviyesini dBFS olarak gösterir; kayıt diske alınmaz.
+- **Ortam profili ve gürültü kapısı** — 3 saniyelik sessizliği dinleyip ortam tabanını öğrenir; konuşma aralarındaki artık gürültüyü bu tabana göre bastırır.
 - **HushMic** — isteğe bağlı, ayrıca kurulması gereken yüksek kaliteli motor.
 - **Ham mikrofon** — temizleme kapalı.
 - Tepsi menüsünden mikrofon seçimi; otomatik varsayılanı takip etme veya cihazı sabitleme.
@@ -23,7 +24,9 @@ MIT lisanslıdır.
 EQ yalnızca RNNoise modunda etkindir. PipeWire zinciri EQ değişikliğinde yeniden
 başlar; kısa bir mikrofon kesintisi olabilir.
 
-Sinyal sırası: high-pass → RNNoise → EQ → kalibrasyon kazancı → limiter.
+Sinyal sırası: high-pass → RNNoise → EQ → ortam gürültü kapısı → kalibrasyon
+kazancı → limiter. Kapı yalnızca öğrenilmiş bir ortam profili varken ve açıksa
+zincire eklenir; profilsiz durumda sinyal doğrudan limiter'a gider.
 Limiter tepeyi −1 dBFS'e sınırlar ve yaklaşık 5 ms gecikme ekler. Kalibrasyon,
 **işlenmiş `mic.clean` çıkışını** önce 1,5 saniye sessizlik ve ardından 6 saniye
 konuşma boyunca ölçer. Sessizlik oda gürültüsünü ayırt eder; konuşmanın 20 ms
@@ -99,6 +102,28 @@ Kalibrasyon yalnızca RNNoise/`mic.clean` modu açıkken yapılır. Canlı göst
 RMS (ortalama seviye) ve tepe dBFS değerini gösterir; “limiter devrede olabilir”
 uyarısı geliyorsa konuşma tepeleri limiter tavanına yaklaşıyordur.
 
+### Ortam gürültüsünü öğrenme
+
+Aynı penceredeki **Sessizliği öğren (3 sn)** düğmesine basın ve 3 saniye boyunca
+konuşmayın. Fan, klima ve benzeri sesler normal çalışırken ölçüm yapılmalıdır;
+mikrofonu normal kullanım konumunda bırakın. Kayıt sırasında konuşma veya ani bir
+ses algılanırsa öğrenme reddedilir ve tekrar denenir.
+
+Öğrenme bitince uygulama ortam tabanını dBFS olarak gösterir ve gürültü kapısını
+açar. **Gürültü kapısı** onay kutusuyla kapatıp açabilir, yandaki listeden gücü
+seçebilirsiniz:
+
+- **Hafif** — eşik tabandan 14 dB yukarıda, bastırma −12 dB; konuşmaya en az dokunur.
+- **Dengeli** — 10 dB pay, −20 dB bastırma; varsayılan.
+- **Güçlü** — 6 dB pay, −32 dB bastırma; sessiz ortamlarda daha temiz ama çok
+  alçak sesli konuşmayı kesebilir.
+
+Kapı, konuşma **aralarındaki** artık gürültüyü azaltır. Konuşma sırasındaki
+gürültüyü ise RNNoise bastırır; ikisi birlikte çalışır. Kapı tek başına bozuk kablo,
+kırpılma veya çok gürültülü ortamdaki konuşmayı temizleyemez. Mikrofonu, mesafeyi
+veya ortamı değiştirdiğinizde profili yeniden öğrenin; eski profil yeni koşullarda
+çok agresif veya çok zayıf kalabilir.
+
 Durum ve teşhis:
 
 ```bash
@@ -142,5 +167,10 @@ sudo ~/.local/bin/bt-reset
   desteğini kontrol edin.
 - RNNoise eklentisi bulunamıyor: dağıtımınızda LADSPA eklentisinin paketini ve
   dosya yolunu kontrol edin.
+- Gürültü kapısı çalışmıyor: önce **Sessizliği öğren** ile profil oluşturun.
+  Profil `~/.config/mic-tray/config.json` içindeki `noise` alanında, kapı ayarı
+  `gate` alanında tutulur. Öğrenme sırasında servis kısa süre yeniden başlar.
+- Kapı konuşmanın başını kesiyorsa gücü **Hafif** yapın veya profili daha sessiz
+  bir anda yeniden öğrenin.
 
 HushMic/DPDFNet2 ayrı bir kurulumdur; yüklenmemişse HushMic modu kullanılamaz.
