@@ -96,7 +96,7 @@ context.modules = [
             media.name       = "Mikrofon (Gürültü Temizleme)"
             filter.graph = {{
                 nodes = [
-                    {{ type  = builtin
+{gate_node}                    {{ type  = builtin
                       name  = highpass
                       label = bq_highpass
                       control = {{ "Freq" = 80.0 "Q" = 0.7 }} }}
@@ -111,7 +111,7 @@ context.modules = [
                           "Dry Mix"                    = 0.0
                       }} }}
 {eq_nodes}
-{gate_node}                    {{ type   = ladspa
+                    {{ type   = ladspa
                       name   = peak_limiter
                       plugin = /usr/lib/ladspa/lsp-plugins-ladspa.so
                       label  = "http://lsp-plug.in/plugins/ladspa/limiter_mono"
@@ -131,9 +131,9 @@ context.modules = [
                       }} }}
                 ]
                 links = [
-                    {{ output = "highpass:Out" input = "rnnoise:Input" }}
+{gate_links}                    {{ output = "highpass:Out" input = "rnnoise:Input" }}
 {eq_links}
-{gate_links}
+                    {{ output = "eq_treble:Out" input = "peak_limiter:Input" }}
                 ]
             }}
             audio.rate     = 48000
@@ -375,13 +375,20 @@ def noise_of(state):
             return None
         return max(-120.0, min(0.0, value))
 
+    try:
+        profile_version = int(raw.get("profile_version", 0))
+    except (TypeError, ValueError):
+        profile_version = 0
+    valid = profile_version == 2 and raw.get("source") == "raw"
     return {
-        "floor_db": number("floor_db"),
-        "low_db": number("low_db"),
-        "mid_db": number("mid_db"),
-        "high_db": number("high_db"),
+        "floor_db": number("floor_db") if valid else None,
+        "low_db": number("low_db") if valid else None,
+        "mid_db": number("mid_db") if valid else None,
+        "high_db": number("high_db") if valid else None,
         "gain_db": number("gain_db"),
         "captured_at": str(raw.get("captured_at") or ""),
+        "profile_version": profile_version,
+        "source": raw.get("source"),
     }
 
 
@@ -414,7 +421,7 @@ def gate_graph(state, enabled=None):
     """Profil tabanlı gürültü kapısı düğümü ve bağlantıları."""
     params = gate_params(state, enabled)
     if params is None:
-        return "", '                    { output = "eq_treble:Out" input = "peak_limiter:Input" }'
+        return "", ""
     node = f"""\
                     {{ type   = ladspa
                       name   = profiled_gate
@@ -439,8 +446,7 @@ def gate_graph(state, enabled=None):
                       }} }}
 """
     links = """\
-                    { output = "eq_treble:Out" input = "profiled_gate:Input" }
-                    { output = "profiled_gate:Output" input = "peak_limiter:Input" }"""
+                    { output = "profiled_gate:Output" input = "highpass:In" }"""
     return node, links
 
 
@@ -540,6 +546,14 @@ def source_exists(name):
         if len(fields) > 1 and fields[1] == name:
             return True
     return False
+
+
+def profile_source(state):
+    """Ham mikrofon kaynağını seç; gürültü profili RNNoise öncesinden alınır."""
+    for name in (feeding_mic(), state.get("mic"), default_source()):
+        if source_exists(name):
+            return name
+    return None
 
 
 def list_sources():
@@ -1310,6 +1324,7 @@ class NoiseWindow(Gtk.Window):
         self._learning_started = 0.0
         self._learning_retries = 0
         self._learning_pending = False
+        self._profile_source = None
         self._noise_guard = False
         self.set_border_width(14)
         self.set_default_size(460, -1)
@@ -1349,7 +1364,7 @@ class NoiseWindow(Gtk.Window):
         box.pack_start(strength_row, False, False, 0)
 
         hint = Gtk.Label(
-            label="Öğrenirken 3 saniye konuşmayın; fan ve klima normal çalışsın. Kapı, öğrenilen tabanın altındaki artık gürültüyü konuşma aralarında bastırır; konuşma sırasındaki gürültüyü RNNoise azaltır.",
+            label="Ölçüm, RNNoise öncesindeki ham mikrofon kaynağından alınır. Öğrenirken 3 saniye konuşmayın; fan ve klima normal çalışsın. Kapı, öğrenilen tabanın altındaki artık gürültüyü konuşma aralarında bastırır; konuşma sırasındaki gürültüyü RNNoise azaltır.",
             xalign=0,
         )
         hint.set_line_wrap(True)
@@ -1417,21 +1432,24 @@ class NoiseWindow(Gtk.Window):
         self.learn_button.set_sensitive(False)
         self.gate_toggle.set_sensitive(False)
         self.gate_strength.set_sensitive(False)
-        self.update_status("zincir hazırlanıyor…")
-        self.tray.mark_busy()
-        apply_eq(self.tray.state, gate_enabled=False)
-        GLib.timeout_add(1200, self._start_noise_record)
+        self._profile_source = profile_source(self.tray.state)
+        if not self._profile_source:
+            self._finish_noise_learning(error="Ham mikrofon kaynağı bulunamadı")
+            return
+        self.update_status("ham mikrofon hazırlanıyor…")
+        GLib.timeout_add(250, self._start_noise_record)
 
     def _start_noise_record(self):
         if not self._learning_pending or self._learning_process is not None:
             return False
-        if not source_exists(CLEAN_SRC):
+        self._profile_source = profile_source(self.tray.state)
+        if not self._profile_source:
             self._learning_retries += 1
             if self._learning_retries <= 6:
-                self.update_status("mikrofon kaynağı bekleniyor…")
+                self.update_status("ham mikrofon kaynağı bekleniyor…")
                 GLib.timeout_add(500, self._start_noise_record)
                 return False
-            self._finish_noise_learning(error="Temizleme kaynağı hazır değil", restore=True)
+            self._finish_noise_learning(error="Ham mikrofon kaynağı hazır değil")
             return False
 
         fd, path = tempfile.mkstemp(prefix="mic-tray-noise-", suffix=".wav")
@@ -1439,7 +1457,7 @@ class NoiseWindow(Gtk.Window):
         self._learning_path = path
         self._learning_started = time.monotonic()
         command = [
-            "pw-record", "--target", CLEAN_SRC,
+            "pw-record", "--target", self._profile_source,
             "--rate", str(CALIBRATION_RATE), "--channels", "1",
             "--channel-map", "MONO", "--format", "s16", "--container", "wav",
             "--sample-count", str(NOISE_LEARN_SAMPLES), path,
@@ -1450,7 +1468,7 @@ class NoiseWindow(Gtk.Window):
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
         except OSError as exc:
-            self._finish_noise_learning(error=f"Kayıt başlatılamadı: {exc}", restore=True)
+            self._finish_noise_learning(error=f"Kayıt başlatılamadı: {exc}")
             return False
         self.update_status("3 sn sessiz kalın…")
         GLib.timeout_add(200, self._poll_noise_learning)
@@ -1470,7 +1488,7 @@ class NoiseWindow(Gtk.Window):
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait()
-            self._finish_noise_learning(error="Kayıt zaman aşımına uğradı", restore=True)
+            self._finish_noise_learning(error="Kayıt zaman aşımına uğradı")
             return False
         if proc.poll() is None:
             remaining = max(0.0, NOISE_LEARN_SECONDS - elapsed)
@@ -1483,28 +1501,28 @@ class NoiseWindow(Gtk.Window):
                 raise ValueError("Kayıt tamamlanmadı; mikrofon kaynağını kontrol edin")
             measured = analyze_noise_wav(self._learning_path)
         except (OSError, ValueError, wave.Error, struct.error) as exc:
-            self._finish_noise_learning(error=str(exc), restore=True)
+            self._finish_noise_learning(error=str(exc))
             return False
 
-        gain = gain_db_of(self.tray.state)
         self.tray.state["noise"] = {
-            "floor_db": round(measured["floor_db"] - gain, 2),
-            "low_db": round(measured["low_db"] - gain, 2),
-            "mid_db": round(measured["mid_db"] - gain, 2),
-            "high_db": round(measured["high_db"] - gain, 2),
-            "gain_db": gain,
+            "profile_version": 2,
+            "source": "raw",
+            "floor_db": measured["floor_db"],
+            "low_db": measured["low_db"],
+            "mid_db": measured["mid_db"],
+            "high_db": measured["high_db"],
+            "gain_db": 0.0,
             "captured_at": time.strftime("%d.%m %H:%M"),
         }
         gate = gate_of(self.tray.state)
         self.tray.state["gate"] = {"enabled": True, "strength": gate["strength"]}
         save_state(self.tray.state)
-        self.tray.mark_busy()
         apply_eq(self.tray.state)
         warning = "ortam gürültüsü yüksek" if measured["floor_db"] > -40.0 else None
         self._finish_noise_learning(detail=warning)
         return False
 
-    def _finish_noise_learning(self, error=None, detail=None, restore=False):
+    def _finish_noise_learning(self, error=None, detail=None):
         self._learning_pending = False
         self._learning_process = None
         if self._learning_path:
@@ -1513,8 +1531,6 @@ class NoiseWindow(Gtk.Window):
             except OSError:
                 pass
             self._learning_path = None
-        if restore:
-            apply_eq(self.tray.state)
         self.refresh()
         if error or detail:
             self.update_status(error or detail)
@@ -1529,7 +1545,7 @@ class NoiseWindow(Gtk.Window):
             except subprocess.TimeoutExpired:
                 proc.kill()
         if self._learning_pending or self._learning_process or self._learning_path:
-            self._finish_noise_learning(error="Öğrenme iptal edildi", restore=True)
+            self._finish_noise_learning(error="Öğrenme iptal edildi")
 
     def on_close(self, *_args):
         self.cancel_noise_learning()
@@ -1816,7 +1832,7 @@ def main():
         dump()
         return
     if "--version" in sys.argv:
-        print("mic-tray 1.5")
+        print("mic-tray 1.6")
         return
     lock = acquire_single_instance()
     if lock is None:

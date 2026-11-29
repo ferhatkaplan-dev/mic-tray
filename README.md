@@ -104,10 +104,17 @@ uyarısı geliyorsa konuşma tepeleri limiter tavanına yaklaşıyordur.
 
 ### Ortam gürültüsünü öğrenme
 
-Tepsi menüsünden **Ortam gürültüsü…** penceresini açıp **Sessizliği öğren (3 sn)**
-düğmesine basın ve 3 saniye boyunca konuşmayın. Fan, klima ve benzeri sesler normal çalışırken ölçüm yapılmalıdır;
+Önce **Gürültü temizleme (stabil)** modunu açın. Ardından tepsi menüsünden
+**Ortam gürültüsü…** penceresini açıp **Sessizliği öğren (3 sn)** düğmesine basın
+ve 3 saniye boyunca konuşmayın. Fan, klima ve benzeri sesler normal çalışırken ölçüm yapılmalıdır;
 mikrofonu normal kullanım konumunda bırakın. Kayıt sırasında konuşma veya ani bir
 ses algılanırsa öğrenme reddedilir ve tekrar denenir.
+
+Profil, RNNoise uygulanmış `mic.clean` çıkışından değil, zinciri besleyen ham
+mikrofon kaynağından ölçülür. Böylece RNNoise'ın sessizlikte bastırdığı gürültü
+profilin sıfıra yakın ya da hatalı düşük görünmesine yol açmaz.
+Profil formatı değiştiği için önceki sürümde öğrenilmiş bir profil varsa yeniden
+öğrenin.
 
 Öğrenme bitince uygulama ortam tabanını dBFS olarak gösterir ve gürültü kapısını
 açar. Aynı penceredeki onay kutusuyla kapatıp açabilir, güç listesinden seviyeyi
