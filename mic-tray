@@ -533,7 +533,13 @@ def default_source():
 
 
 def source_exists(name):
-    return bool(name) and name in run(["pactl", "list", "short", "sources"], timeout=8)
+    if not name:
+        return False
+    for line in run(["pactl", "list", "short", "sources"], timeout=8).splitlines():
+        fields = line.split("\t")
+        if len(fields) > 1 and fields[1] == name:
+            return True
+    return False
 
 
 def list_sources():
