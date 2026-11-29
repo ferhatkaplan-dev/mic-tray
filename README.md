@@ -104,13 +104,13 @@ uyarısı geliyorsa konuşma tepeleri limiter tavanına yaklaşıyordur.
 
 ### Ortam gürültüsünü öğrenme
 
-Aynı penceredeki **Sessizliği öğren (3 sn)** düğmesine basın ve 3 saniye boyunca
-konuşmayın. Fan, klima ve benzeri sesler normal çalışırken ölçüm yapılmalıdır;
+Tepsi menüsünden **Ortam gürültüsü…** penceresini açıp **Sessizliği öğren (3 sn)**
+düğmesine basın ve 3 saniye boyunca konuşmayın. Fan, klima ve benzeri sesler normal çalışırken ölçüm yapılmalıdır;
 mikrofonu normal kullanım konumunda bırakın. Kayıt sırasında konuşma veya ani bir
 ses algılanırsa öğrenme reddedilir ve tekrar denenir.
 
 Öğrenme bitince uygulama ortam tabanını dBFS olarak gösterir ve gürültü kapısını
-açar. **Gürültü kapısı** onay kutusuyla kapatıp açabilir, yandaki listeden gücü
+açar. Aynı penceredeki onay kutusuyla kapatıp açabilir, güç listesinden seviyeyi
 seçebilirsiniz:
 
 - **Hafif** — eşik tabandan 14 dB yukarıda, bastırma −12 dB; konuşmaya en az dokunur.
