@@ -9,9 +9,9 @@ MIT lisanslıdır.
 
 ## Özellikler
 
-- **RNNoise + spektral gürültü azaltma** — 3 saniyelik ortam sessizliğinden 15 bantlı
-  bir gürültü profili öğrenir; bu profili konuşma sırasında da sürekli bastırır.
-  Gürültü kapısı değildir: konuşma aralarını bekleyip açılıp kapanmaz.
+- **Ayrı spektral gürültü azaltma modu** — 3 saniyelik ortam sessizliğinden 15 bantlı
+  profil öğrenir ve bunu konuşma sırasında da uygular. RNNoise ve EQ zincirinden
+  bağımsızdır; konuşma aralarında açılıp kapanan bir kapı değildir.
 - **Limiter** — LSP mono limiter, EQ ve kalibrasyon kazancından sonra; tepe seviyesi −1 dBFS'te tutulur.
 - **Konuşarak seviye ayarı** — sessizlik tabanı ve konuşma tepelerini ölçüp gain'i güvenli headroom ile otomatik ayarlar.
 - **Canlı seviye göstergesi** — işlenmiş çıkışın RMS ve tepe seviyesini dBFS olarak gösterir; kayıt diske alınmaz.
@@ -25,13 +25,13 @@ MIT lisanslıdır.
 EQ yalnızca temizleme modunda etkindir. PipeWire zinciri EQ değişikliğinde yeniden
 başlar; kısa bir mikrofon kesintisi olabilir.
 
-Sinyal sırası (ortam profili açıkken): ham mikrofon → `ffmpeg afftdn` (15 bantlı
-profil) → `mic.denoise` sanal kaynağı → high-pass → RNNoise → EQ → kalibrasyon
-kazancı → limiter → `mic.clean`. Profil yoksa veya gürültü azaltma kapalıysa
-zincir doğrudan ham mikrofonu kullanır. Limiter tepeyi −1 dBFS'e sınırlar ve
-yaklaşık 5 ms gecikme ekler. Spektral aşama tamponlara bağlı olarak yaklaşık
+**RNNoise temizleme modu** high-pass → RNNoise → EQ → gain → limiter → `mic.clean`
+zincirini kullanır. Ayrı **Ortam profili (spektral, tek başına)** modu ise ham
+mikrofon → `ffmpeg afftdn` (15 bantlı profil) → `mic.denoise` çıkışını kullanır;
+RNNoise, EQ ve limiter bu modda devrede değildir. Limiter tepeyi −1 dBFS'e sınırlar
+ve yaklaşık 5 ms gecikme ekler. Spektral aşama tamponlara bağlı olarak yaklaşık
 100–200 ms ek gecikme oluşturabilir; canlı izleme ve düşük gecikmeli görüşmelerde
-fark edilebilir. Gecikme önemliyse gürültü azaltmayı kapatabilirsiniz.
+fark edilebilir.
 
 Kalibrasyon, **işlenmiş `mic.clean` çıkışını** önce 1,5 saniye sessizlik ve ardından
 6 saniye konuşma boyunca ölçer. Sessizlik oda gürültüsünü ayırt eder; konuşmanın
@@ -110,8 +110,8 @@ uyarısı geliyorsa konuşma tepeleri limiter tavanına yaklaşıyordur.
 
 ### Ortam gürültüsünü öğrenme
 
-Önce **Gürültü temizleme (stabil)** modunu açın. Ardından tepsi menüsünden
-**Ortam gürültüsü…** penceresini açıp **Sessizliği öğren (3 sn)** düğmesine basın
+Tepsi menüsünden **Ortam gürültüsü…** penceresini herhangi bir moddayken açın.
+**Sessizliği öğren (3 sn)** düğmesine basın
 ve 3 saniye boyunca konuşmayın. Fan, klima ve benzeri sesler normal çalışırken ölçüm yapılmalıdır;
 mikrofonu normal kullanım konumunda bırakın. Kayıt sırasında konuşma veya ani bir
 ses algılanırsa öğrenme reddedilir ve tekrar denenir.
@@ -122,9 +122,10 @@ profilin sıfıra yakın ya da hatalı düşük görünmesine yol açmaz. Profil
 göreli gürültü şekli olarak saklanır (`profile_version: 3`). Önceki sürümde
 öğrenilmiş bir profil varsa yeniden öğrenin; eski profil geçersiz sayılır.
 
-Öğrenme bitince uygulama ortam tabanını dBFS olarak gösterir ve spektral gürültü
-azaltmayı açar. Aynı penceredeki onay kutusuyla kapatıp açabilir, güç listesinden
-seviyeyi seçebilirsiniz:
+Öğrenme bitince uygulama ortam tabanını dBFS olarak gösterir ve **Ortam profili
+(spektral, tek başına)** moduna geçer. Bu modda varsayılan mikrofon doğrudan
+`mic.denoise` olur; RNNoise/EQ zinciri kullanılmaz. Aynı penceredeki onay kutusuyla
+modu kapatıp açabilir, güç listesinden seviyeyi seçebilirsiniz:
 
 - **Hafif** — `nr=6`, taban payı 8 dB; en doğal, yaklaşık 6–8 dB bastırma.
 - **Dengeli** — `nr=12`, taban payı 10 dB; varsayılan, yaklaşık 12 dB bastırma.
@@ -132,8 +133,7 @@ seviyeyi seçebilirsiniz:
   konuşmada renklenme olabilir.
 
 Bu aşama, öğrenilen ortam gürültüsünü **konuşma sırasında da** spektral olarak
-çıkarır. Gürültü kapısı gibi konuşma aralarını bekleyip açılıp kapanmaz. RNNoise
-ek olarak konuşma dışı sesleri ve artıkları temizler. Mikrofonu, mesafeyi veya
+çıkarır. Gürültü kapısı gibi konuşma aralarını bekleyip açılıp kapanmaz. Mikrofonu, mesafeyi veya
 ortamı değiştirdiğinizde profili yeniden öğrenin; eski profil yeni koşullarda
 çok agresif veya çok zayıf kalabilir.
 

@@ -3,6 +3,7 @@
 
 Modlar:
   clean : RNNoise zinciri (stabil, hafif)   -> mic.clean
+  denoise: öğrenilmiş profilli afftdn       -> mic.denoise (tek başına)
   hush  : HushMic / DPDFNet2 (maks. kalite) -> hushmic_source
   raw   : temizleme kapalı                  -> donanım mikrofonu
 
@@ -958,27 +959,42 @@ def stop_hushmic():
 
 def apply_mode(state, mode, announce=True, restart=True):
     state["mode"] = mode
+    denoise = state.setdefault("denoise", {})
+    denoise["enabled"] = mode == "denoise"
     if mode == "clean":
         stop_hushmic()
-        if denoise_params(state) is not None:
-            started = denoiser.start(state)
-            if started:
-                state.setdefault("denoise", {})["source"] = denoiser.source
-                target = DENOISE_SRC
-            else:
-                target = state["mic"] or ""
-        else:
-            denoiser.stop(cleanup=True)
-            target = state["mic"] or ""
+        denoiser.stop(cleanup=True)
+        target = state["mic"] or ""
         changed = write_conf(state, target=target)
         if restart or changed or not service_active():
             start_or_restart()
         ensure_clean_default()
         if announce:
-            if denoise_params(state) is not None and denoiser.running():
-                notify("Gürültü temizleme açık (RNNoise + ortam profili)")
-            else:
-                notify("Gürültü temizleme açık (RNNoise)")
+            notify("Gürültü temizleme açık (RNNoise)")
+    elif mode == "denoise":
+        stop_hushmic()
+        run(["systemctl", "--user", "stop", SERVICE], timeout=10)
+        if denoise_params(state) is None:
+            denoise["enabled"] = False
+            state["mode"] = "raw"
+            denoiser.stop(cleanup=True)
+            if state["mic"]:
+                run(["pactl", "set-default-source", state["mic"]])
+            if announce:
+                notify("Önce Ortam gürültüsü penceresinden profili öğrenin")
+        elif denoiser.start(state):
+            denoise["source"] = denoiser.source
+            run(["pactl", "set-default-source", DENOISE_SRC])
+            if announce:
+                notify("Spektral gürültü azaltma açık (tek başına)")
+        else:
+            denoise["enabled"] = False
+            state["mode"] = "raw"
+            denoiser.stop(cleanup=True)
+            if state["mic"]:
+                run(["pactl", "set-default-source", state["mic"]])
+            if announce:
+                notify("Spektral azaltma başlatılamadı: " + (denoiser.error_text() or "hata"))
     elif mode == "hush":
         denoiser.stop(cleanup=True)
         run(["systemctl", "--user", "stop", SERVICE], timeout=10)
@@ -1003,28 +1019,16 @@ def apply_mode(state, mode, announce=True, restart=True):
 
 def apply_denoise(state, restart=True):
     """Ortam profili tabanlı spektral gürültü azaltmayı aç/kapat."""
-    if state["mode"] != "clean":
-        denoiser.stop(cleanup=True)
-        save_state(state)
-        return
-    if denoise_params(state) is not None:
-        if denoiser.start(state):
-            state.setdefault("denoise", {})["source"] = denoiser.source
-            target = DENOISE_SRC
-        else:
-            target = state["mic"] or ""
-            notify(
-                "Gürültü azaltma başlatılamadı: "
-                + (denoiser.error_text() or "bilinmeyen hata")
-            )
+    enabled = denoise_of(state)["enabled"]
+    if enabled and noise_of(state)["floor_db"] is not None:
+        apply_mode(state, "denoise", announce=True, restart=restart)
     else:
-        denoiser.stop(cleanup=True)
-        target = state["mic"] or ""
-    changed = write_conf(state, target=target)
-    if restart or changed or not service_active():
-        start_or_restart()
-    ensure_clean_default()
-    save_state(state)
+        if state["mode"] == "denoise":
+            apply_mode(state, "raw", announce=False, restart=restart)
+        else:
+            state.setdefault("denoise", {})["enabled"] = False
+            denoiser.stop(cleanup=True)
+            save_state(state)
 
 
 def apply_eq(state):
@@ -1051,16 +1055,15 @@ def apply_eq(state):
 
 def apply_mic(state, mic):
     state["mic"] = mic
-    if state["mode"] == "clean":
-        if denoise_params(state) is not None:
-            if denoiser.start(state):
-                state.setdefault("denoise", {})["source"] = denoiser.source
-                target = DENOISE_SRC
-            else:
-                target = state["mic"] or ""
+    if state["mode"] == "denoise":
+        if denoiser.start(state):
+            state.setdefault("denoise", {})["source"] = denoiser.source
+            run(["pactl", "set-default-source", DENOISE_SRC])
         else:
-            denoiser.stop(cleanup=True)
-            target = state["mic"] or ""
+            apply_mode(state, "raw", announce=False)
+    elif state["mode"] == "clean":
+        denoiser.stop(cleanup=True)
+        target = mic or ""
         changed = write_conf(state, target=target)
         if changed or not service_active():
             start_or_restart()
@@ -1746,7 +1749,7 @@ class NoiseWindow(Gtk.Window):
         box.pack_start(strength_row, False, False, 0)
 
         hint = Gtk.Label(
-            label="Ölçüm, zinciri besleyen ham mikrofon kaynağından alınır. Öğrenirken 3 saniye konuşmayın; fan ve klima normal çalışsın. Öğrenilen profil, konuşma sırasında ortam gürültüsünü sürekli bastırmak için kullanılır; bu bir gürültü kapısı değildir.",
+            label="Profili herhangi bir moddayken öğrenebilirsiniz; ölçüm seçili ham mikrofondan alınır. 3 saniye konuşmayın, fan ve klima normal çalışsın. Öğrenince ‘Ortam profili (spektral, tek başına)’ modu açılır; RNNoise ve EQ uygulanmaz.",
             xalign=0,
         )
         hint.set_line_wrap(True)
@@ -1810,9 +1813,6 @@ class NoiseWindow(Gtk.Window):
         if self._learning_pending or (
             self.tray.eqwin and self.tray.eqwin._calibration_process
         ):
-            return
-        if self.tray.state["mode"] != "clean" or not service_active():
-            self.update_status("önce gürültü temizlemeyi açın")
             return
         if not shutil.which("pw-record"):
             self.update_status("pw-record bulunamadı")
@@ -1981,25 +1981,22 @@ class MicTray:
         if time.monotonic() < self._busy_until:
             self.rebuild()
             return True
-        if self.state["mode"] == "clean" and denoise_params(self.state) is not None:
+        if self.state["mode"] == "denoise" and denoise_params(self.state) is not None:
             if not denoiser.running():
                 if denoiser.start(self.state):
                     self.state.setdefault("denoise", {})["source"] = denoiser.source
-                    changed = write_conf(self.state, target=DENOISE_SRC)
-                    if changed or not service_active():
-                        start_or_restart()
-                    ensure_clean_default()
+                    run(["pactl", "set-default-source", DENOISE_SRC])
                     self.mark_busy(6)
                 elif denoiser.failures >= 3:
                     self.state.setdefault("denoise", {})["enabled"] = False
                     save_state(self.state)
                     denoiser.stop(cleanup=True)
-                    target = self.state["mic"] or raw_mic_source(self.state) or ""
-                    write_conf(self.state, target=target)
-                    start_or_restart()
+                    self.state["mode"] = "raw"
+                    if self.state["mic"]:
+                        run(["pactl", "set-default-source", self.state["mic"]])
                     denoiser.failures = 0
-                    notify("Gürültü azaltma başlatılamadı; RNNoise ile devam ediliyor")
-        elif self.state["mode"] == "clean":
+                    notify("Spektral azaltma başlatılamadı; ham mikrofona dönüldü")
+        elif self.state["mode"] != "clean":
             if denoiser.running():
                 denoiser.stop(cleanup=True)
         else:
@@ -2038,6 +2035,8 @@ class MicTray:
     def icon(self):
         if self.state["mode"] == "clean" and service_active():
             return "microphone-sensitivity-high-symbolic"
+        if self.state["mode"] == "denoise" and denoiser.running():
+            return "microphone-sensitivity-high-symbolic"
         if self.state["mode"] == "hush" and hushmic_running():
             return "audio-input-microphone-symbolic"
         return "microphone-sensitivity-muted-symbolic"
@@ -2053,16 +2052,12 @@ class MicTray:
         menu = Gtk.Menu()
 
         # durum satırı
-        if mode == "clean" and service_active():
-            if denoise_params(self.state) is not None and denoiser.running():
-                raw = denoiser.source or (self.state.get("denoise") or {}).get("source")
-                status = (
-                    f"Temizleme açık — {source_label(raw, sources) if raw else 'kaynak bekleniyor'}"
-                    " · ortam profili"
-                )
-            else:
-                fed = feeding_mic()
-                status = f"Temizleme açık — {source_label(fed, sources) if fed else 'kaynak bekleniyor'}"
+        if mode == "denoise" and denoiser.running():
+            raw = denoiser.source or (self.state.get("denoise") or {}).get("source")
+            status = f"Spektral azaltma açık — {source_label(raw, sources) if raw else 'kaynak bekleniyor'}"
+        elif mode == "clean" and service_active():
+            fed = feeding_mic()
+            status = f"RNNoise temizleme açık — {source_label(fed, sources) if fed else 'kaynak bekleniyor'}"
         elif mode == "hush" and hushmic_running():
             status = "HushMic açık — maksimum kalite"
         elif mode == "raw":
@@ -2078,6 +2073,7 @@ class MicTray:
         # modlar
         for label, m in (
             ("Gürültü temizleme (stabil)", "clean"),
+            ("Ortam profili (spektral, tek başına)", "denoise"),
             ("Maksimum kalite (HushMic)", "hush"),
             ("Temizlemesiz (ham mikrofon)", "raw"),
         ):
@@ -2231,6 +2227,11 @@ class MicTray:
 
     # --- olaylar
     def on_mode(self, _item, mode):
+        if mode == "denoise" and noise_of(self.state)["floor_db"] is None:
+            self.open_noise_window()
+            self.noisewin.update_status("önce profili öğrenin")
+            GLib.timeout_add(600, lambda: (self.rebuild(), False)[1])
+            return
         self.state["mode"] = mode
         self.mark_busy()
         apply_mode(self.state, mode)
