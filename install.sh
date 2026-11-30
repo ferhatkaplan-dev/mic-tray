@@ -17,7 +17,7 @@ fail() { printf 'Hata: %s\n' "$*" >&2; exit 1; }
 [[ -n "${XDG_RUNTIME_DIR:-}" && -S "$XDG_RUNTIME_DIR/bus" ]] || fail 'Kullanıcı D-Bus oturumu bulunamadı. Masaüstü oturumunuz açıkken çalıştırın.'
 
 missing=()
-for cmd in python3 systemctl pactl pw-link pw-record; do
+for cmd in python3 systemctl pactl pw-link pw-record pw-cat ffmpeg; do
     command -v "$cmd" >/dev/null 2>&1 || missing+=("$cmd")
 done
 [[ -x /usr/bin/pipewire ]] || missing+=(pipewire)
@@ -26,11 +26,15 @@ done
 if ((${#missing[@]})); then
     printf 'Eksik bağımlılıklar: %s\n' "${missing[*]}" >&2
     if command -v pacman >/dev/null 2>&1; then
-        printf 'Arch/CachyOS için (komut otomatik çalıştırılmaz):\n  sudo pacman -S --needed pipewire pipewire-pulse libpulse python python-gobject gtk3 libayatana-appindicator noise-suppression-for-voice lsp-plugins-ladspa\n' >&2
+        printf 'Arch/CachyOS için (komut otomatik çalıştırılmaz):\n  sudo pacman -S --needed pipewire pipewire-pulse libpulse python python-gobject gtk3 libayatana-appindicator noise-suppression-for-voice lsp-plugins-ladspa ffmpeg\n' >&2
     else
-        printf 'Dağıtımınızın paket yöneticisiyle PipeWire, PipeWire-Pulse, Python 3, PyGObject, GTK 3, Ayatana AppIndicator, RNNoise LADSPA ve LSP Plugins LADSPA kurun.\n' >&2
+        printf 'Dağıtımınızın paket yöneticisiyle PipeWire, PipeWire-Pulse, Python 3, PyGObject, GTK 3, Ayatana AppIndicator, RNNoise LADSPA, LSP Plugins LADSPA ve FFmpeg (afftdn filtresiyle) kurun.\n' >&2
     fi
     exit 1
+fi
+
+if ! ffmpeg -hide_banner -filters 2>/dev/null | grep -q 'afftdn'; then
+    fail 'FFmpeg afftdn filtresi bulunamadı; spektral gürültü azaltma kullanılamaz.'
 fi
 
 if ! python3 -c 'import gi; gi.require_version("Gtk", "3.0"); gi.require_version("PangoCairo", "1.0"); gi.require_version("AyatanaAppIndicator3", "0.1"); from gi.repository import Gtk, PangoCairo, AyatanaAppIndicator3' >/dev/null 2>&1; then

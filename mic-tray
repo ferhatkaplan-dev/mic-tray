@@ -42,7 +42,9 @@ STATE_PATH = os.path.join(STATE_DIR, "config.json")
 SERVICE = "mic-clean.service"
 CLEAN_SRC = "mic.clean"
 HUSH_SRC = "hushmic_source"
-HIDDEN_SOURCES = {CLEAN_SRC, HUSH_SRC}
+DENOISE_SRC = "mic.denoise"
+DENOISE_SINK = "mic.denoise.sink"
+HIDDEN_SOURCES = {CLEAN_SRC, HUSH_SRC, DENOISE_SRC}
 
 EQ_DEFAULT = {"bass": 0.0, "mid": 0.0, "treble": 0.0, "preset": "flat"}
 EQ_PRESETS = {
@@ -67,12 +69,14 @@ NOISE_LEARN_SAMPLES = round(CALIBRATION_RATE * NOISE_LEARN_SECONDS)
 NOISE_MIN_DBFS = -75.0
 NOISE_LEVEL_SPREAD_LIMIT_DB = 12.0
 NOISE_PEAK_MARGIN_LIMIT_DB = 22.0
-GATE_STRENGTHS = {
-    "light":    {"label": "Hafif",   "margin_db": 14.0, "reduction_db": -12.0},
-    "balanced": {"label": "Dengeli", "margin_db": 10.0, "reduction_db": -20.0},
-    "strong":   {"label": "Güçlü",   "margin_db": 6.0,  "reduction_db": -32.0},
+NOISE_PROFILE_VERSION = 3
+NOISE_BAND_CENTRES = [80, 120, 180, 270, 410, 620, 930, 1400, 2100, 3150, 4750, 7100, 10700, 16000, 24000]
+DENOISE_STRENGTHS = {
+    "light":    {"label": "Hafif",   "nr": 6.0,  "nf_offset": 8.0},
+    "balanced": {"label": "Dengeli", "nr": 12.0, "nf_offset": 10.0},
+    "strong":   {"label": "Güçlü",   "nr": 24.0, "nf_offset": 12.0},
 }
-GATE_DEFAULT = {"enabled": False, "strength": "balanced"}
+DENOISE_DEFAULT = {"enabled": False, "strength": "balanced"}
 
 CONF_TEMPLATE = """\
 # mic-tray tarafından üretildi — elle düzenlemek yerine tepsi menüsünü kullan.
@@ -98,7 +102,7 @@ context.modules = [
             media.name       = "Mikrofon (Gürültü Temizleme)"
             filter.graph = {{
                 nodes = [
-{gate_node}                    {{ type  = builtin
+                    {{ type  = builtin
                       name  = highpass
                       label = bq_highpass
                       control = {{ "Freq" = 80.0 "Q" = 0.7 }} }}
@@ -133,7 +137,7 @@ context.modules = [
                       }} }}
                 ]
                 links = [
-{gate_links}                    {{ output = "highpass:Out" input = "rnnoise:Input" }}
+                    {{ output = "highpass:Out" input = "rnnoise:Input" }}
 {eq_links}
                     {{ output = "eq_treble:Out" input = "peak_limiter:Input" }}
                 ]
@@ -270,7 +274,7 @@ def analyze_calibration_wav(path):
     quiet = sorted(rms for rms, _peak in frames[:quiet_frames])
     speech_frames = frames[quiet_frames:]
     noise_floor_dbfs = quiet[len(quiet) // 2]
-    # Noise gate: at least 8 dB above measured room/mic noise and above a
+    # Speech detection threshold: above measured room/mic noise and a
     # conservative absolute floor. Use RMS for voice detection, peak for headroom.
     speech_gate = max(-52.0, noise_floor_dbfs + 8.0)
     active = [(rms, peak) for rms, peak in speech_frames if rms >= speech_gate]
@@ -323,6 +327,64 @@ def _rms_dbfs(samples):
     return 20 * math.log10(max(rms, 1e-9))
 
 
+def _fft(values):
+    """Küçük, bağımlılıksız radix-2 FFT (yalnız profil çıkarımı için)."""
+    data = [complex(value) for value in values]
+    n = len(data)
+    j = 0
+    for i in range(1, n):
+        bit = n >> 1
+        while j & bit:
+            j ^= bit
+            bit >>= 1
+        j ^= bit
+        if i < j:
+            data[i], data[j] = data[j], data[i]
+    length = 2
+    while length <= n:
+        angle = -2.0 * math.pi / length
+        step = complex(math.cos(angle), math.sin(angle))
+        half = length // 2
+        for start in range(0, n, length):
+            w = 1.0 + 0.0j
+            for index in range(start, start + half):
+                even = data[index]
+                odd = data[index + half] * w
+                data[index] = even + odd
+                data[index + half] = even - odd
+                w *= step
+        length <<= 1
+    return data
+
+
+def _band_profile(samples, rate=CALIBRATION_RATE):
+    """FFT ile afftdn'nin 15 bantlık göreli gürültü şeklini çıkar."""
+    frame_size = 2048
+    if len(samples) < frame_size:
+        raise ValueError("Gürültü profili için kayıt çok kısa")
+    half = frame_size // 2
+    window = [
+        0.5 - 0.5 * math.cos(2.0 * math.pi * index / (frame_size - 1))
+        for index in range(frame_size)
+    ]
+    energy = [0.0] * len(NOISE_BAND_CENTRES)
+    frames = 0
+    for start in range(0, len(samples) - frame_size + 1, frame_size // 2):
+        frame = [float(samples[start + index]) * window[index] for index in range(frame_size)]
+        spectrum = _fft(frame)
+        power = [abs(spectrum[index]) ** 2 for index in range(half + 1)]
+        for band, centre in enumerate(NOISE_BAND_CENTRES):
+            low = max(1, int((centre / 1.224745) * frame_size / rate))
+            high = min(half, int((centre * 1.224745) * frame_size / rate))
+            energy[band] += sum(power[low : high + 1])
+        frames += 1
+    if not frames:
+        raise ValueError("Gürültü profili çıkarılamadı")
+    levels = [10.0 * math.log10(max(value / frames, 1e-20)) for value in energy]
+    mean = sum(levels) / len(levels)
+    return [max(-24.0, min(24.0, level - mean)) for level in levels]
+
+
 def analyze_noise_wav(path):
     """Sessizlik kaydından ortam tabanını ve kaba bant dağılımını çıkar."""
     with wave.open(path, "rb") as wav:
@@ -367,6 +429,7 @@ def analyze_noise_wav(path):
         "low_db": round(low, 2),
         "mid_db": round(mid, 2),
         "high_db": round(high, 2),
+        "band_profile": [round(value, 2) for value in _band_profile(samples)],
     }
 
 
@@ -385,75 +448,72 @@ def noise_of(state):
         profile_version = int(raw.get("profile_version", 0))
     except (TypeError, ValueError):
         profile_version = 0
-    valid = profile_version == 2 and raw.get("source") == "raw"
+    profile = []
+    if profile_version == NOISE_PROFILE_VERSION and raw.get("source") == "raw":
+        for value in raw.get("band_profile") or []:
+            try:
+                band = float(value)
+            except (TypeError, ValueError):
+                break
+            if not math.isfinite(band):
+                break
+            profile.append(max(-24.0, min(24.0, band)))
+    valid = len(profile) == len(NOISE_BAND_CENTRES)
     return {
         "floor_db": number("floor_db") if valid else None,
         "low_db": number("low_db") if valid else None,
         "mid_db": number("mid_db") if valid else None,
         "high_db": number("high_db") if valid else None,
-        "gain_db": number("gain_db"),
+        "band_profile": profile if valid else [],
         "captured_at": str(raw.get("captured_at") or ""),
         "profile_version": profile_version,
         "source": raw.get("source"),
     }
 
 
-def gate_of(state):
-    raw = state.get("gate") or {}
+def denoise_of(state):
+    raw = state.get("denoise") or {}
     strength = raw.get("strength")
-    if strength not in GATE_STRENGTHS:
+    if strength not in DENOISE_STRENGTHS:
         strength = "balanced"
-    return {"enabled": bool(raw.get("enabled", False)), "strength": strength}
-
-
-def gate_params(state, enabled=None):
-    gate = gate_of(state)
-    noise = noise_of(state)
-    active = gate["enabled"] if enabled is None else bool(enabled)
-    if not active or noise["floor_db"] is None:
-        return None
-    preset = GATE_STRENGTHS[gate["strength"]]
-    threshold_db = max(-70.0, min(-18.0, noise["floor_db"] + preset["margin_db"]))
+    source = raw.get("source")
     return {
-        "threshold_db": threshold_db,
-        "threshold_lin": 10 ** (threshold_db / 20.0),
-        "reduction_lin": 10 ** (preset["reduction_db"] / 20.0),
-        "strength": gate["strength"],
-        "preset": preset,
+        "enabled": bool(raw.get("enabled", False)),
+        "strength": strength,
+        "source": str(source) if source else None,
     }
 
 
-def gate_graph(state, enabled=None):
-    """Profil tabanlı gürültü kapısı düğümü ve bağlantıları."""
-    params = gate_params(state, enabled)
+def denoise_params(state):
+    denoise = denoise_of(state)
+    noise = noise_of(state)
+    if not denoise["enabled"] or noise["floor_db"] is None or not noise["band_profile"]:
+        return None
+    preset = DENOISE_STRENGTHS[denoise["strength"]]
+    nf = max(-80.0, min(-20.0, noise["floor_db"] + preset["nf_offset"]))
+    rf = max(-80.0, min(-20.0, nf - 25.0))
+    return {
+        "strength": denoise["strength"],
+        "preset": preset,
+        "nf": round(nf, 1),
+        "rf": round(rf, 1),
+        "nr": preset["nr"],
+        "bn": "|".join(f"{value:.2f}" for value in noise["band_profile"]),
+    }
+
+
+def denoise_filter(state):
+    params = denoise_params(state)
     if params is None:
-        return "", ""
-    node = f"""\
-                    {{ type   = ladspa
-                      name   = profiled_gate
-                      plugin = /usr/lib/ladspa/lsp-plugins-ladspa.so
-                      label  = "http://lsp-plug.in/plugins/ladspa/gate_mono"
-                      control = {{
-                          "Bypass"              = 0
-                          "Input gain (G)"      = 1.0
-                          "Output gain (G)"     = 1.0
-                          "Sidechain mode"      = 1
-                          "Curve threshold (G)" = {params["threshold_lin"]:.6f}
-                          "Curve zone size (G)" = 0.25
-                          "Hysteresis"          = 0
-                          "Attack (ms)"         = 5.0
-                          "Release (ms)"        = 120.0
-                          "Hold time (ms)"      = 100.0
-                          "Reduction (G)"       = {params["reduction_lin"]:.6f}
-                          "Makeup gain (G)"     = 1.0
-                          "Dry gain (G)"        = 0.0
-                          "Wet gain (G)"        = 1.0
-                          "Dry/Wet balance (%)" = 100
-                      }} }}
-"""
-    links = """\
-                    { output = "profiled_gate:Output" input = "highpass:In" }"""
-    return node, links
+        return None
+    return (
+        "afftdn=nt=custom"
+        f":bn={params['bn']}"
+        f":nf={params['nf']:.1f}"
+        f":nr={params['nr']:.1f}"
+        f":rf={params['rf']:.1f}"
+        ":tn=0"
+    )
 
 
 def preset_for(vals):
@@ -503,10 +563,10 @@ def load_state():
     data.setdefault("mic", None)
     data.setdefault("mode", "clean" if service_active() else "raw")
     data.setdefault("noise", {})
-    data.setdefault("gate", dict(GATE_DEFAULT))
+    data.setdefault("denoise", dict(DENOISE_DEFAULT))
     data["eq"] = eq_of(data)
     data["gain_db"] = gain_db_of(data)
-    data["gate"] = gate_of(data)
+    data["denoise"] = denoise_of(data)
     return data
 
 
@@ -554,12 +614,47 @@ def source_exists(name):
     return False
 
 
-def profile_source(state):
-    """Ham mikrofon kaynağını seç; gürültü profili RNNoise öncesinden alınır."""
-    for name in (feeding_mic(), state.get("mic"), default_source()):
-        if source_exists(name):
+def sink_exists(name):
+    if not name:
+        return False
+    for line in run(["pactl", "list", "short", "sinks"], timeout=8).splitlines():
+        fields = line.split("\t")
+        if len(fields) > 1 and fields[1] == name:
+            return True
+    return False
+
+
+def is_virtual_source(name):
+    return (
+        not name
+        or name in HIDDEN_SOURCES
+        or name == DENOISE_SINK
+        or ".monitor" in name
+    )
+
+
+def raw_mic_source(state):
+    """Profil ve spektral temizleme için gerçek (sanal olmayan) mikrofonu seç."""
+    if state.get("mic") and source_exists(state["mic"]):
+        return state["mic"]
+    saved = (state.get("denoise") or {}).get("source")
+    if saved and source_exists(saved) and not is_virtual_source(saved):
+        return saved
+    default = default_source()
+    if default and not is_virtual_source(default) and source_exists(default):
+        return default
+    fed = feeding_mic()
+    if fed and not is_virtual_source(fed) and source_exists(fed):
+        return fed
+    for name, _description in list_sources():
+        if not is_virtual_source(name):
             return name
     return None
+
+
+def profile_source(state):
+    """Ham mikrofon kaynağı; profil RNNoise/spektral temizleme öncesinden alınır."""
+    return raw_mic_source(state)
 
 
 def list_sources():
@@ -607,25 +702,242 @@ def source_label(name, sources):
     return name or "—"
 
 
+class SpectralDenoiser:
+    """Ham mikrofonu afftdn ile temizleyip mic.denoise sanal kaynağına yazar."""
+
+    def __init__(self):
+        self.procs = []
+        self.modules = []
+        self.source = None
+        self.filter_text = None
+        self.failures = 0
+        self.error = None
+        self._log = None
+        self.log_path = os.path.join(HOME, ".local/state/mic-tray/denoise.log")
+
+    def running(self):
+        return bool(self.procs) and all(proc.poll() is None for proc in self.procs)
+
+    def _module_ids(self):
+        ids = []
+        for line in run(["pactl", "list", "short", "modules"], timeout=8).splitlines():
+            fields = line.split("\t")
+            if len(fields) < 3:
+                continue
+            name, args = fields[1], fields[2]
+            if (
+                (name == "module-null-sink" and "sink_name=mic.denoise.sink" in args)
+                or (name == "module-remap-source" and "source_name=mic.denoise" in args)
+            ):
+                ids.append(fields[0])
+        return ids
+
+    def _unload_modules(self):
+        ids = list(dict.fromkeys(self.modules + self._module_ids()))
+        for module_id in ids:
+            run(["pactl", "unload-module", str(module_id)], timeout=5)
+        self.modules = []
+
+    def _ensure_modules(self):
+        if source_exists(DENOISE_SRC) and sink_exists(DENOISE_SINK):
+            return True
+        self._unload_modules()
+        sink_id = run(
+            [
+                "pactl", "load-module", "module-null-sink",
+                f"sink_name={DENOISE_SINK}", "channels=1", "rate=48000",
+                "channel_map=mono", "sink_properties=device.description=mic-tray-denoise",
+            ],
+            timeout=8,
+        )
+        if not sink_id:
+            return False
+        self.modules.append(sink_id)
+        source_id = run(
+            [
+                "pactl", "load-module", "module-remap-source",
+                f"master={DENOISE_SINK}.monitor", f"source_name={DENOISE_SRC}",
+                "source_properties=device.description=mic-tray-denoise",
+            ],
+            timeout=8,
+        )
+        if not source_id:
+            self._unload_modules()
+            return False
+        self.modules.append(source_id)
+        for _ in range(12):
+            if source_exists(DENOISE_SRC) and sink_exists(DENOISE_SINK):
+                return True
+            time.sleep(0.1)
+        self._unload_modules()
+        return False
+
+    def _close_log(self):
+        if self._log:
+            try:
+                self._log.close()
+            except OSError:
+                pass
+            self._log = None
+
+    def stop(self, cleanup=False):
+        for proc in reversed(self.procs):
+            if proc.poll() is None:
+                proc.terminate()
+        for proc in reversed(self.procs):
+            try:
+                proc.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                try:
+                    proc.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    pass
+        self.procs = []
+        self.source = None
+        self.filter_text = None
+        self._close_log()
+        if cleanup:
+            self._unload_modules()
+
+    def _fail(self, message):
+        self.error = message
+        self.failures += 1
+        self.stop(cleanup=False)
+        return False
+
+    def error_text(self):
+        if self.error:
+            return self.error
+        try:
+            with open(self.log_path, encoding="utf-8", errors="replace") as fh:
+                lines = [line.strip() for line in fh if line.strip()]
+        except OSError:
+            return ""
+        return lines[-1] if lines else ""
+
+    def start(self, state):
+        raw = raw_mic_source(state)
+        filter_text = denoise_filter(state)
+        if (
+            self.running()
+            and self.source == raw
+            and self.filter_text == filter_text
+        ):
+            return True
+        self.stop(cleanup=False)
+        if not raw:
+            return self._fail("ham mikrofon bulunamadı")
+        if not shutil.which("ffmpeg"):
+            return self._fail("ffmpeg bulunamadı")
+        if not filter_text:
+            return self._fail("ortam profili geçersiz")
+        if not self._ensure_modules():
+            return self._fail("sanal kaynak oluşturulamadı")
+
+        os.makedirs(os.path.dirname(self.log_path), exist_ok=True)
+        try:
+            self._log = open(self.log_path, "w", encoding="utf-8")
+        except OSError:
+            self._log = None
+        log = self._log or subprocess.DEVNULL
+        record = processor = playback = None
+        try:
+            record = subprocess.Popen(
+                [
+                    "pw-record", "--target", raw, "--rate", "48000",
+                    "--channels", "1", "--channel-map", "MONO",
+                    "--format", "s16", "--latency", "20ms", "--raw", "-",
+                ],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=log,
+                start_new_session=True,
+            )
+            processor = subprocess.Popen(
+                [
+                    "ffmpeg", "-hide_banner", "-loglevel", "error",
+                    "-f", "s16le", "-ar", "48000", "-ac", "1", "-i", "pipe:0",
+                    "-af", filter_text,
+                    "-f", "s16le", "-ar", "48000", "-ac", "1", "pipe:1",
+                ],
+                stdin=record.stdout, stdout=subprocess.PIPE, stderr=log,
+                start_new_session=True,
+            )
+            playback = subprocess.Popen(
+                [
+                    "pw-cat", "--playback", "--target", DENOISE_SINK,
+                    "--rate", "48000", "--channels", "1", "--channel-map", "MONO",
+                    "--format", "s16", "--latency", "20ms", "--raw", "-",
+                ],
+                stdin=processor.stdout, stderr=log,
+                start_new_session=True,
+            )
+        except OSError as exc:
+            for proc in (playback, processor, record):
+                if proc and proc.poll() is None:
+                    proc.terminate()
+            self.error = f"ses hattı başlatılamadı: {exc}"
+            self.stop(cleanup=False)
+            return False
+        finally:
+            if record and record.stdout:
+                try:
+                    record.stdout.close()
+                except OSError:
+                    pass
+            if processor and processor.stdout:
+                try:
+                    processor.stdout.close()
+                except OSError:
+                    pass
+
+        self.procs = [record, processor, playback]
+        self.source = raw
+        self.filter_text = filter_text
+        time.sleep(0.15)
+        if not self.running():
+            return self._fail("ses hattı hemen kapandı")
+        self.error = None
+        self.failures = 0
+        return True
+
+
+denoiser = SpectralDenoiser()
+
+
 # ------------------------------------------------------------------- eylemler
-def render_conf(state, gate_enabled=None):
-    target = f'                target.object = "{state["mic"]}"' if state["mic"] else ""
+def ensure_clean_default():
+    """mic.clean düğümü hazır olduğunda varsayılan kaynağı ona çevir."""
+    if not source_exists(CLEAN_SRC):
+        return False
+    if default_source() == CLEAN_SRC:
+        return True
+    run(["pactl", "set-default-source", CLEAN_SRC])
+    return default_source() == CLEAN_SRC
+
+
+def chain_target(state):
+    if denoise_params(state) and denoiser.running():
+        return DENOISE_SRC
+    return state["mic"] or ""
+
+
+def render_conf(state, target=None):
+    if target is None:
+        target = chain_target(state)
+    target_line = f'                target.object = "{target}"' if target else ""
     nodes, links = eq_graph(eq_of(state))
-    gate_node, gate_links = gate_graph(state, gate_enabled)
     return CONF_TEMPLATE.format(
-        target=target,
+        target=target_line,
         eq_nodes=nodes,
         eq_links=links,
-        gate_node=gate_node,
-        gate_links=gate_links,
         gain_linear=gain_linear(gain_db_of(state)),
         limiter_threshold=LIMITER_THRESHOLD,
     )
 
 
-def write_conf(state, gate_enabled=None):
+def write_conf(state, target=None):
     """Zincir dosyasını yaz; içerik değiştiyse True döndür."""
-    text = render_conf(state, gate_enabled)
+    text = render_conf(state, target)
     try:
         with open(CONF_PATH, encoding="utf-8") as fh:
             if fh.read() == text:
@@ -648,13 +960,27 @@ def apply_mode(state, mode, announce=True, restart=True):
     state["mode"] = mode
     if mode == "clean":
         stop_hushmic()
-        changed = write_conf(state)
+        if denoise_params(state) is not None:
+            started = denoiser.start(state)
+            if started:
+                state.setdefault("denoise", {})["source"] = denoiser.source
+                target = DENOISE_SRC
+            else:
+                target = state["mic"] or ""
+        else:
+            denoiser.stop(cleanup=True)
+            target = state["mic"] or ""
+        changed = write_conf(state, target=target)
         if restart or changed or not service_active():
             start_or_restart()
-        run(["pactl", "set-default-source", CLEAN_SRC])
+        ensure_clean_default()
         if announce:
-            notify("Gürültü temizleme açık (RNNoise)")
+            if denoise_params(state) is not None and denoiser.running():
+                notify("Gürültü temizleme açık (RNNoise + ortam profili)")
+            else:
+                notify("Gürültü temizleme açık (RNNoise)")
     elif mode == "hush":
+        denoiser.stop(cleanup=True)
         run(["systemctl", "--user", "stop", SERVICE], timeout=10)
         if not hushmic_running():
             subprocess.Popen(
@@ -665,6 +991,7 @@ def apply_mode(state, mode, announce=True, restart=True):
         if announce:
             notify("HushMic açık (DPDFNet2, maks. kalite)")
     else:  # raw
+        denoiser.stop(cleanup=True)
         stop_hushmic()
         run(["systemctl", "--user", "stop", SERVICE], timeout=10)
         if state["mic"]:
@@ -674,24 +1001,73 @@ def apply_mode(state, mode, announce=True, restart=True):
     save_state(state)
 
 
-def apply_eq(state, gate_enabled=None):
+def apply_denoise(state, restart=True):
+    """Ortam profili tabanlı spektral gürültü azaltmayı aç/kapat."""
+    if state["mode"] != "clean":
+        denoiser.stop(cleanup=True)
+        save_state(state)
+        return
+    if denoise_params(state) is not None:
+        if denoiser.start(state):
+            state.setdefault("denoise", {})["source"] = denoiser.source
+            target = DENOISE_SRC
+        else:
+            target = state["mic"] or ""
+            notify(
+                "Gürültü azaltma başlatılamadı: "
+                + (denoiser.error_text() or "bilinmeyen hata")
+            )
+    else:
+        denoiser.stop(cleanup=True)
+        target = state["mic"] or ""
+    changed = write_conf(state, target=target)
+    if restart or changed or not service_active():
+        start_or_restart()
+    ensure_clean_default()
+    save_state(state)
+
+
+def apply_eq(state):
     """Ekolayzer ayarını zincire uygula (zincir yeniden başlar)."""
-    write_conf(state, gate_enabled)
     if state["mode"] != "clean":
         return
-    start_or_restart()
-    run(["pactl", "set-default-source", CLEAN_SRC])
+    if denoise_params(state) is not None:
+        if not denoiser.running():
+            denoiser.start(state)
+        if denoiser.running():
+            state.setdefault("denoise", {})["source"] = denoiser.source
+            target = DENOISE_SRC
+        else:
+            target = state["mic"] or ""
+    else:
+        denoiser.stop(cleanup=True)
+        target = state["mic"] or ""
+    changed = write_conf(state, target=target)
+    if changed or not service_active():
+        start_or_restart()
+    ensure_clean_default()
+    save_state(state)
 
 
 def apply_mic(state, mic):
     state["mic"] = mic
-    save_state(state)
     if state["mode"] == "clean":
-        write_conf(state)
-        start_or_restart()
-        run(["pactl", "set-default-source", CLEAN_SRC])
+        if denoise_params(state) is not None:
+            if denoiser.start(state):
+                state.setdefault("denoise", {})["source"] = denoiser.source
+                target = DENOISE_SRC
+            else:
+                target = state["mic"] or ""
+        else:
+            denoiser.stop(cleanup=True)
+            target = state["mic"] or ""
+        changed = write_conf(state, target=target)
+        if changed or not service_active():
+            start_or_restart()
+        ensure_clean_default()
     elif state["mode"] == "raw" and mic:
         run(["pactl", "set-default-source", mic])
+    save_state(state)
     notify(f"Mikrofon: {'Otomatik' if not mic else source_label(mic, list_sources())}")
 
 
@@ -1355,22 +1731,22 @@ class NoiseWindow(Gtk.Window):
         self.learn_button = Gtk.Button(label="Sessizliği öğren (3 sn)")
         self.learn_button.connect("clicked", self.on_learn_noise)
         row.pack_start(self.learn_button, False, False, 0)
-        self.gate_toggle = Gtk.CheckButton(label="Gürültü kapısını kullan")
-        self.gate_toggle.connect("toggled", self.tray.on_gate_toggled)
-        row.pack_start(self.gate_toggle, False, False, 0)
+        self.denoise_toggle = Gtk.CheckButton(label="Gürültü azaltmayı kullan")
+        self.denoise_toggle.connect("toggled", self.tray.on_denoise_toggled)
+        row.pack_start(self.denoise_toggle, False, False, 0)
         box.pack_start(row, False, False, 0)
 
         strength_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         strength_row.pack_start(Gtk.Label(label="Bastırma gücü:", xalign=0), False, False, 0)
-        self.gate_strength = Gtk.ComboBoxText()
-        for key, preset in GATE_STRENGTHS.items():
-            self.gate_strength.append(key, preset["label"])
-        self.gate_strength.connect("changed", self.tray.on_gate_strength)
-        strength_row.pack_start(self.gate_strength, False, False, 0)
+        self.denoise_strength = Gtk.ComboBoxText()
+        for key, preset in DENOISE_STRENGTHS.items():
+            self.denoise_strength.append(key, preset["label"])
+        self.denoise_strength.connect("changed", self.tray.on_denoise_strength)
+        strength_row.pack_start(self.denoise_strength, False, False, 0)
         box.pack_start(strength_row, False, False, 0)
 
         hint = Gtk.Label(
-            label="Ölçüm, RNNoise öncesindeki ham mikrofon kaynağından alınır. Öğrenirken 3 saniye konuşmayın; fan ve klima normal çalışsın. Kapı, öğrenilen tabanın altındaki artık gürültüyü konuşma aralarında bastırır; konuşma sırasındaki gürültüyü RNNoise azaltır.",
+            label="Ölçüm, zinciri besleyen ham mikrofon kaynağından alınır. Öğrenirken 3 saniye konuşmayın; fan ve klima normal çalışsın. Öğrenilen profil, konuşma sırasında ortam gürültüsünü sürekli bastırmak için kullanılır; bu bir gürültü kapısı değildir.",
             xalign=0,
         )
         hint.set_line_wrap(True)
@@ -1378,7 +1754,7 @@ class NoiseWindow(Gtk.Window):
         box.pack_start(hint, False, False, 0)
 
         strength_hint = Gtk.Label(
-            label="Hafif: daha doğal · Dengeli: önerilen · Güçlü: alçak sesli konuşmayı kesebilir",
+            label="Hafif: en doğal · Dengeli: önerilen · Güçlü: en çok bastırır; aşırı ayarda konuşmada renklenme olabilir",
             xalign=0,
         )
         strength_hint.set_line_wrap(True)
@@ -1392,14 +1768,22 @@ class NoiseWindow(Gtk.Window):
 
     def refresh(self):
         noise = noise_of(self.tray.state)
-        gate = gate_of(self.tray.state)
+        denoise = denoise_of(self.tray.state)
+        params = denoise_params(self.tray.state)
         if noise["floor_db"] is None:
             text = "Ortam profili yok — sessizliği öğrenerek başlayın"
         else:
-            text = f"Öğrenilen ortam tabanı: {noise['floor_db']:.1f} dBFS"
+            text = f"Öğrenilen ortam profili: {noise['floor_db']:.1f} dBFS"
             if noise["captured_at"]:
                 text += f" · {noise['captured_at']}"
-            text += " · kapı açık" if gate["enabled"] else " · kapı kapalı"
+            if denoise["enabled"] and params is not None:
+                text += f" · gürültü azaltma açık ({params['nr']:.0f} dB)"
+            elif denoise["enabled"]:
+                text += " · başlatılıyor…"
+            else:
+                text += " · kapalı"
+        if denoiser.error and denoise["enabled"]:
+            text += f" · {denoiser.error}"
         self.status.set_text(text)
         bands = (noise["low_db"], noise["mid_db"], noise["high_db"])
         if any(value is None for value in bands):
@@ -1410,10 +1794,10 @@ class NoiseWindow(Gtk.Window):
             )
         learning = self._learning_pending
         self._noise_guard = True
-        self.gate_toggle.set_active(gate["enabled"] and noise["floor_db"] is not None)
-        self.gate_toggle.set_sensitive(noise["floor_db"] is not None and not learning)
-        self.gate_strength.set_active_id(gate["strength"])
-        self.gate_strength.set_sensitive(not learning)
+        self.denoise_toggle.set_active(denoise["enabled"] and noise["floor_db"] is not None)
+        self.denoise_toggle.set_sensitive(noise["floor_db"] is not None and not learning)
+        self.denoise_strength.set_active_id(denoise["strength"])
+        self.denoise_strength.set_sensitive(not learning)
         self.learn_button.set_sensitive(not learning)
         self._noise_guard = False
 
@@ -1436,8 +1820,8 @@ class NoiseWindow(Gtk.Window):
         self._learning_retries = 0
         self._learning_pending = True
         self.learn_button.set_sensitive(False)
-        self.gate_toggle.set_sensitive(False)
-        self.gate_strength.set_sensitive(False)
+        self.denoise_toggle.set_sensitive(False)
+        self.denoise_strength.set_sensitive(False)
         self._profile_source = profile_source(self.tray.state)
         if not self._profile_source:
             self._finish_noise_learning(error="Ham mikrofon kaynağı bulunamadı")
@@ -1511,20 +1895,26 @@ class NoiseWindow(Gtk.Window):
             return False
 
         self.tray.state["noise"] = {
-            "profile_version": 2,
+            "profile_version": NOISE_PROFILE_VERSION,
             "source": "raw",
             "floor_db": measured["floor_db"],
             "low_db": measured["low_db"],
             "mid_db": measured["mid_db"],
             "high_db": measured["high_db"],
-            "gain_db": 0.0,
+            "band_profile": measured["band_profile"],
             "captured_at": time.strftime("%d.%m %H:%M"),
         }
-        gate = gate_of(self.tray.state)
-        self.tray.state["gate"] = {"enabled": True, "strength": gate["strength"]}
+        denoise = denoise_of(self.tray.state)
+        self.tray.state["denoise"] = {
+            "enabled": True,
+            "strength": denoise["strength"],
+            "source": self._profile_source,
+        }
         save_state(self.tray.state)
-        apply_eq(self.tray.state)
-        warning = "ortam gürültüsü yüksek" if measured["floor_db"] > -40.0 else None
+        apply_denoise(self.tray.state)
+        warning = "ortam gürültüsü yüksek; güçlü ayar deneyin" if measured["floor_db"] > -40.0 else None
+        if denoiser.error:
+            warning = f"gürültü azaltma başlatılamadı: {denoiser.error}"
         self._finish_noise_learning(detail=warning)
         return False
 
@@ -1591,7 +1981,33 @@ class MicTray:
         if time.monotonic() < self._busy_until:
             self.rebuild()
             return True
+        if self.state["mode"] == "clean" and denoise_params(self.state) is not None:
+            if not denoiser.running():
+                if denoiser.start(self.state):
+                    self.state.setdefault("denoise", {})["source"] = denoiser.source
+                    changed = write_conf(self.state, target=DENOISE_SRC)
+                    if changed or not service_active():
+                        start_or_restart()
+                    ensure_clean_default()
+                    self.mark_busy(6)
+                elif denoiser.failures >= 3:
+                    self.state.setdefault("denoise", {})["enabled"] = False
+                    save_state(self.state)
+                    denoiser.stop(cleanup=True)
+                    target = self.state["mic"] or raw_mic_source(self.state) or ""
+                    write_conf(self.state, target=target)
+                    start_or_restart()
+                    denoiser.failures = 0
+                    notify("Gürültü azaltma başlatılamadı; RNNoise ile devam ediliyor")
+        elif self.state["mode"] == "clean":
+            if denoiser.running():
+                denoiser.stop(cleanup=True)
+        else:
+            if denoiser.running():
+                denoiser.stop(cleanup=True)
         st = service_state()
+        if self.state["mode"] == "clean" and st == "active":
+            ensure_clean_default()
         if self.state["mode"] == "clean" and st != "active":
             if st == "failed":
                 # kendi kendine toparlanmayı dene
@@ -1638,8 +2054,15 @@ class MicTray:
 
         # durum satırı
         if mode == "clean" and service_active():
-            fed = feeding_mic()
-            status = f"Temizleme açık — {source_label(fed, sources) if fed else 'kaynak bekleniyor'}"
+            if denoise_params(self.state) is not None and denoiser.running():
+                raw = denoiser.source or (self.state.get("denoise") or {}).get("source")
+                status = (
+                    f"Temizleme açık — {source_label(raw, sources) if raw else 'kaynak bekleniyor'}"
+                    " · ortam profili"
+                )
+            else:
+                fed = feeding_mic()
+                status = f"Temizleme açık — {source_label(fed, sources) if fed else 'kaynak bekleniyor'}"
         elif mode == "hush" and hushmic_running():
             status = "HushMic açık — maksimum kalite"
         elif mode == "raw":
@@ -1752,7 +2175,7 @@ class MicTray:
             self.noisewin.refresh()
         self.rebuild()
 
-    def on_gate_toggled(self, button):
+    def on_denoise_toggled(self, button):
         if self.noisewin and self.noisewin._noise_guard:
             return
         noise = noise_of(self.state)
@@ -1760,31 +2183,41 @@ class MicTray:
             self.open_noise_window()
             self.noisewin.update_status("önce sessizliği öğrenin")
             self.noisewin._noise_guard = True
-            self.noisewin.gate_toggle.set_active(False)
+            self.noisewin.denoise_toggle.set_active(False)
             self.noisewin._noise_guard = False
             return
-        gate = gate_of(self.state)
-        self.state["gate"] = {"enabled": button.get_active(), "strength": gate["strength"]}
+        denoise = denoise_of(self.state)
+        self.state["denoise"] = {
+            "enabled": button.get_active(),
+            "strength": denoise["strength"],
+            "source": denoise.get("source"),
+        }
         save_state(self.state)
         self.mark_busy()
-        apply_eq(self.state)
+        apply_denoise(self.state)
         self.rebuild()
         if self.noisewin:
             self.noisewin.refresh()
 
-    def on_gate_strength(self, combo):
+    def on_denoise_strength(self, combo):
         if self.noisewin and self.noisewin._noise_guard:
             return
         key = combo.get_active_id()
-        if key not in GATE_STRENGTHS:
+        if key not in DENOISE_STRENGTHS:
             return
-        gate = gate_of(self.state)
-        self.state["gate"] = {"enabled": gate["enabled"], "strength": key}
+        denoise = denoise_of(self.state)
+        self.state["denoise"] = {
+            "enabled": denoise["enabled"],
+            "strength": key,
+            "source": denoise.get("source"),
+        }
         save_state(self.state)
-        if gate["enabled"]:
+        if denoise["enabled"]:
             self.mark_busy()
-            apply_eq(self.state)
+            apply_denoise(self.state)
         self.rebuild()
+        if self.noisewin:
+            self.noisewin.refresh()
 
     def quit(self):
         if self.eqwin:
@@ -1793,6 +2226,7 @@ class MicTray:
             self.eqwin.stop_monitor()
         if self.noisewin:
             self.noisewin.cancel_noise_learning()
+        denoiser.stop(cleanup=True)
         Gtk.main_quit()
 
     # --- olaylar
@@ -1819,11 +2253,12 @@ def dump():
         "gain_db": state["gain_db"],
         "limiter": {"enabled": True, "ceiling_dbfs": -1.0, "lookahead_ms": 5.0},
         "noise": noise_of(state),
-        "gate": {
-            **gate_of(state),
-            "threshold_db": (
-                gate_params(state)["threshold_db"] if gate_params(state) else None
-            ),
+        "denoise": {
+            **denoise_of(state),
+            "params": denoise_params(state),
+            "running": denoiser.running(),
+            "live_source": denoiser.source,
+            "error": denoiser.error_text() or None,
         },
         "service_active": service_active(),
         "hushmic_running": hushmic_running(),
@@ -1838,7 +2273,7 @@ def main():
         dump()
         return
     if "--version" in sys.argv:
-        print("mic-tray 1.7")
+        print("mic-tray 1.8")
         return
     lock = acquire_single_instance()
     if lock is None:

@@ -1,5 +1,5 @@
 [Unit]
-Description=Mikrofon gurultu temizleme (RNNoise)
+Description=Mikrofon gurultu temizleme (RNNoise ve EQ)
 After=pipewire.service pipewire-session-manager.service
 BindsTo=pipewire.service
 # EQ ayarı değişince zincir sık yeniden başlar; systemd'nin hız sınırı kapatıldı.

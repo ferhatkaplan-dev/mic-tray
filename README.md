@@ -9,11 +9,12 @@ MIT lisanslıdır.
 
 ## Özellikler
 
-- **RNNoise temizleme** — düşük CPU kullanımı hedefleyen varsayılan mod.
+- **RNNoise + spektral gürültü azaltma** — 3 saniyelik ortam sessizliğinden 15 bantlı
+  bir gürültü profili öğrenir; bu profili konuşma sırasında da sürekli bastırır.
+  Gürültü kapısı değildir: konuşma aralarını bekleyip açılıp kapanmaz.
 - **Limiter** — LSP mono limiter, EQ ve kalibrasyon kazancından sonra; tepe seviyesi −1 dBFS'te tutulur.
 - **Konuşarak seviye ayarı** — sessizlik tabanı ve konuşma tepelerini ölçüp gain'i güvenli headroom ile otomatik ayarlar.
 - **Canlı seviye göstergesi** — işlenmiş çıkışın RMS ve tepe seviyesini dBFS olarak gösterir; kayıt diske alınmaz.
-- **Ortam profili ve gürültü kapısı** — 3 saniyelik sessizliği dinleyip ortam tabanını öğrenir; konuşma aralarındaki artık gürültüyü bu tabana göre bastırır.
 - **HushMic** — isteğe bağlı, ayrıca kurulması gereken yüksek kaliteli motor.
 - **Ham mikrofon** — temizleme kapalı.
 - Tepsi menüsünden mikrofon seçimi; otomatik varsayılanı takip etme veya cihazı sabitleme.
@@ -21,16 +22,20 @@ MIT lisanslıdır.
 - Hazır EQ ayarları ve gelişmiş 3 bant slider'ları.
 - İşlenmiş mikrofonu dinleme seçeneği (feedback riskine karşı kulaklık önerilir).
 
-EQ yalnızca RNNoise modunda etkindir. PipeWire zinciri EQ değişikliğinde yeniden
+EQ yalnızca temizleme modunda etkindir. PipeWire zinciri EQ değişikliğinde yeniden
 başlar; kısa bir mikrofon kesintisi olabilir.
 
-Sinyal sırası: high-pass → RNNoise → EQ → ortam gürültü kapısı → kalibrasyon
-kazancı → limiter. Kapı yalnızca öğrenilmiş bir ortam profili varken ve açıksa
-zincire eklenir; profilsiz durumda sinyal doğrudan limiter'a gider.
-Limiter tepeyi −1 dBFS'e sınırlar ve yaklaşık 5 ms gecikme ekler. Kalibrasyon,
-**işlenmiş `mic.clean` çıkışını** önce 1,5 saniye sessizlik ve ardından 6 saniye
-konuşma boyunca ölçer. Sessizlik oda gürültüsünü ayırt eder; konuşmanın 20 ms
-bloklarındaki 95. yüzdelik tepesine yaklaşık 6 dB pay bırakacak gain seçilir.
+Sinyal sırası (ortam profili açıkken): ham mikrofon → `ffmpeg afftdn` (15 bantlı
+profil) → `mic.denoise` sanal kaynağı → high-pass → RNNoise → EQ → kalibrasyon
+kazancı → limiter → `mic.clean`. Profil yoksa veya gürültü azaltma kapalıysa
+zincir doğrudan ham mikrofonu kullanır. Limiter tepeyi −1 dBFS'e sınırlar ve
+yaklaşık 5 ms gecikme ekler. Spektral aşama tamponlara bağlı olarak yaklaşık
+100–200 ms ek gecikme oluşturabilir; canlı izleme ve düşük gecikmeli görüşmelerde
+fark edilebilir. Gecikme önemliyse gürültü azaltmayı kapatabilirsiniz.
+
+Kalibrasyon, **işlenmiş `mic.clean` çıkışını** önce 1,5 saniye sessizlik ve ardından
+6 saniye konuşma boyunca ölçer. Sessizlik oda gürültüsünü ayırt eder; konuşmanın
+20 ms bloklarındaki 95. yüzdelik tepesine yaklaşık 6 dB pay bırakacak gain seçilir.
 Bu sabit bir RMS hedefi değildir: amaç limiter'ı sürekli çalıştırmadan sesi mümkün
 olduğunca yükseltmektir. Oda gürültüsü ile konuşma yeterince ayrışmıyorsa kalibrasyon
 uyarı verir. Gain ±12 dB ile sınırlıdır. Örnek geçici dosyaya yazılır ve bitince silinir.
@@ -39,7 +44,8 @@ uyarı verir. Gain ±12 dB ile sınırlıdır. Örnek geçici dosyaya yazılır 
 
 - Linux, kullanıcı oturumu açıkken çalışan **PipeWire** ve **systemd --user**
 - Python 3, PyGObject, GTK 3, PangoCairo ve Ayatana AppIndicator 0.1 bağları
-- PipeWire-Pulse (`pactl`), `pw-link`, `pw-record`
+- PipeWire-Pulse (`pactl`), `pw-link`, `pw-record`, `pw-cat`
+- **FFmpeg** (`afftdn` filtresiyle); profil tabanlı spektral temizleme için gerekir
 - RNNoise LADSPA eklentisi: `/usr/lib/ladspa/librnnoise_ladspa.so`
 - LSP Plugins LADSPA: `/usr/lib/ladspa/lsp-plugins-ladspa.so`
 - Sway tepsi simgesi için Waybar veya StatusNotifierWatcher sağlayan başka bir panel
@@ -47,7 +53,7 @@ uyarı verir. Gain ±12 dB ile sınırlıdır. Örnek geçici dosyaya yazılır 
 Arch Linux / CachyOS için önerilen bağımlılık kurulumu:
 
 ```bash
-sudo pacman -S --needed pipewire pipewire-pulse libpulse python python-gobject gtk3 libayatana-appindicator noise-suppression-for-voice lsp-plugins-ladspa
+sudo pacman -S --needed pipewire pipewire-pulse libpulse python python-gobject gtk3 libayatana-appindicator noise-suppression-for-voice lsp-plugins-ladspa ffmpeg
 ```
 
 Dağıtım paketlerinin adları veya LADSPA eklentilerinin yolları farklı olabilir.
@@ -112,24 +118,28 @@ ses algılanırsa öğrenme reddedilir ve tekrar denenir.
 
 Profil, RNNoise uygulanmış `mic.clean` çıkışından değil, zinciri besleyen ham
 mikrofon kaynağından ölçülür. Böylece RNNoise'ın sessizlikte bastırdığı gürültü
-profilin sıfıra yakın ya da hatalı düşük görünmesine yol açmaz.
-Profil formatı değiştiği için önceki sürümde öğrenilmiş bir profil varsa yeniden
-öğrenin.
+profilin sıfıra yakın ya da hatalı düşük görünmesine yol açmaz. Profil 15 bantlık
+göreli gürültü şekli olarak saklanır (`profile_version: 3`). Önceki sürümde
+öğrenilmiş bir profil varsa yeniden öğrenin; eski profil geçersiz sayılır.
 
-Öğrenme bitince uygulama ortam tabanını dBFS olarak gösterir ve gürültü kapısını
-açar. Aynı penceredeki onay kutusuyla kapatıp açabilir, güç listesinden seviyeyi
-seçebilirsiniz:
+Öğrenme bitince uygulama ortam tabanını dBFS olarak gösterir ve spektral gürültü
+azaltmayı açar. Aynı penceredeki onay kutusuyla kapatıp açabilir, güç listesinden
+seviyeyi seçebilirsiniz:
 
-- **Hafif** — eşik tabandan 14 dB yukarıda, bastırma −12 dB; konuşmaya en az dokunur.
-- **Dengeli** — 10 dB pay, −20 dB bastırma; varsayılan.
-- **Güçlü** — 6 dB pay, −32 dB bastırma; sessiz ortamlarda daha temiz ama çok
-  alçak sesli konuşmayı kesebilir.
+- **Hafif** — `nr=6`, taban payı 8 dB; en doğal, yaklaşık 6–8 dB bastırma.
+- **Dengeli** — `nr=12`, taban payı 10 dB; varsayılan, yaklaşık 12 dB bastırma.
+- **Güçlü** — `nr=24`, taban payı 12 dB; yaklaşık 20–24 dB bastırma, aşırı ayarda
+  konuşmada renklenme olabilir.
 
-Kapı, konuşma **aralarındaki** artık gürültüyü azaltır. Konuşma sırasındaki
-gürültüyü ise RNNoise bastırır; ikisi birlikte çalışır. Kapı tek başına bozuk kablo,
-kırpılma veya çok gürültülü ortamdaki konuşmayı temizleyemez. Mikrofonu, mesafeyi
-veya ortamı değiştirdiğinizde profili yeniden öğrenin; eski profil yeni koşullarda
+Bu aşama, öğrenilen ortam gürültüsünü **konuşma sırasında da** spektral olarak
+çıkarır. Gürültü kapısı gibi konuşma aralarını bekleyip açılıp kapanmaz. RNNoise
+ek olarak konuşma dışı sesleri ve artıkları temizler. Mikrofonu, mesafeyi veya
+ortamı değiştirdiğinizde profili yeniden öğrenin; eski profil yeni koşullarda
 çok agresif veya çok zayıf kalabilir.
+
+Spektral aşama tamponlara bağlı olarak yaklaşık 100–200 ms gecikme ekleyebilir.
+Canlı izleme veya çok düşük gecikme gereken kullanımda gürültü azaltmayı kapatın;
+RNNoise modu daha düşük gecikmeyle çalışır.
 
 Durum ve teşhis:
 
@@ -141,7 +151,10 @@ pactl list sources short
 ```
 
 Ayarlar `~/.config/mic-tray/config.json`, üretilen PipeWire zinciri
-`~/.config/pipewire/mic-clean.conf` içindedir.
+`~/.config/pipewire/mic-clean.conf` içindedir. Spektral temizleme günlüğü
+`~/.local/state/mic-tray/denoise.log` dosyasına yazılır. `mic.denoise` ve
+`mic.denoise.sink` uygulamanın iç sanal kaynak/sink adlarıdır; bunları mikrofon
+olarak seçmeyin, uygulama `mic.clean` çıkışını kullanır.
 
 ## Kaldırma
 
@@ -174,10 +187,17 @@ sudo ~/.local/bin/bt-reset
   desteğini kontrol edin.
 - RNNoise eklentisi bulunamıyor: dağıtımınızda LADSPA eklentisinin paketini ve
   dosya yolunu kontrol edin.
-- Gürültü kapısı çalışmıyor: önce **Sessizliği öğren** ile profil oluşturun.
-  Profil `~/.config/mic-tray/config.json` içindeki `noise` alanında, kapı ayarı
-  `gate` alanında tutulur. Öğrenme sırasında servis kısa süre yeniden başlar.
-- Kapı konuşmanın başını kesiyorsa gücü **Hafif** yapın veya profili daha sessiz
-  bir anda yeniden öğrenin.
+- Spektral gürültü azaltma çalışmıyor: `ffmpeg -filters | grep afftdn` ile
+  filtrenin kurulu olduğunu doğrulayın. `~/.local/state/mic-tray/denoise.log`
+  son satırlarına ve `pactl list short modules` çıktısında `mic.denoise`
+  modüllerine bakın. Gerekirse pencereyi kapatıp gürültü azaltmayı yeniden açın.
+- Profil v2 (eski sürüm) ise geçersizdir; **Sessizliği öğren** ile yeni 15 bantlı
+  profili oluşturun. Profil `config.json` içindeki `noise` alanında, açma/kapama
+  ve güç `denoise` alanında tutulur; eski `gate` alanı yok sayılır.
+- `mic.clean` varsayılan kaynak olmuyorsa birkaç saniye bekleyin; uygulama
+  düğüm hazır olduğunda varsayılanı kendisi ayarlar. Elle denemek için:
+  `pactl set-default-source mic.clean`.
+- Spektral aşama yaklaşık 100 ms gecikme ekler. Canlı izlemede rahatsız ediyorsa
+  gürültü azaltmayı kapatın; RNNoise modu daha düşük gecikmeyle çalışır.
 
 HushMic/DPDFNet2 ayrı bir kurulumdur; yüklenmemişse HushMic modu kullanılamaz.
